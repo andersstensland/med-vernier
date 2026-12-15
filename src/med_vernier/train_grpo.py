@@ -66,7 +66,7 @@ def main(argv: list[str] | None = None) -> None:
         )
         write_json(Path(output_dir) / "contamination_report.json", contam_report)
 
-    # 2. Optional TraceMed AutoData-inspired capability-frontier filter
+    # 2. Optional capability-frontier prompt filter (0 < pass@k < 1)
     frontier_path = args.frontier_ids or cfg.get("frontier_ids")
     if frontier_path:
         frontier_set = set(read_json(frontier_path).get("frontier_ids", []))

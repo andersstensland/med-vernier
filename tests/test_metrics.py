@@ -2,7 +2,7 @@
 
 import math
 
-from med_rlvr.metrics import (
+from med_vernier.metrics import (
     auroc_confidence,
     bootstrap_ci,
     brier_score_binary,
@@ -11,7 +11,7 @@ from med_rlvr.metrics import (
     selective_accuracy,
     summarize_predictions,
 )
-from med_rlvr.schema import PredictionRecord
+from med_vernier.schema import PredictionRecord
 
 
 def test_brier_and_ece_extremes() -> None:

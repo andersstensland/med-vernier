@@ -1,7 +1,7 @@
 """Tests for exact-match and 13-gram train/eval contamination filtering."""
 
-from med_rlvr.contamination import filter_contaminated
-from med_rlvr.schema import MedicalExample
+from med_vernier.contamination import filter_contaminated
+from med_vernier.schema import MedicalExample
 
 
 def _ex(ex_id: str, ds: str, q: str) -> MedicalExample:

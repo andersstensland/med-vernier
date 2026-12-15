@@ -2,9 +2,9 @@
 
 from pathlib import Path
 
-from med_rlvr.filter_frontier import build_pass_counts_from_rollouts, select_frontier_ids
-from med_rlvr.schema import PredictionRecord, write_json, write_jsonl
-from med_rlvr.table import build_comparison_rows, render_latex_table, render_markdown_table
+from med_vernier.filter_frontier import build_pass_counts_from_rollouts, select_frontier_ids
+from med_vernier.schema import PredictionRecord, write_json, write_jsonl
+from med_vernier.table import build_comparison_rows, render_latex_table, render_markdown_table
 
 
 def test_select_frontier_ids_drops_zero_and_one_pass_rates() -> None:

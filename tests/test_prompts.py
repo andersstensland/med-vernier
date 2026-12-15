@@ -2,8 +2,8 @@
 
 from PIL import Image
 
-from med_rlvr.prompts import build_messages, build_prompt_text, parse_response
-from med_rlvr.schema import MedicalExample
+from med_vernier.prompts import build_messages, build_prompt_text, parse_response
+from med_vernier.schema import MedicalExample
 
 
 def test_parse_strict_yesno_with_confidence() -> None:

@@ -1,4 +1,4 @@
-"""Deterministic clinical degradation perturbations (inspired by TraceMed §6.2).
+"""Deterministic clinical degradation perturbations for robustness evaluation.
 
 Every perturbation is pure, non-mutating, and seeded by ``(seed, example.id)`` so
 evaluation slices and multi-arm comparisons see identical degraded inputs.

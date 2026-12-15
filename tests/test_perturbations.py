@@ -3,8 +3,8 @@
 import numpy as np
 from PIL import Image
 
-from med_rlvr.perturbations import apply_perturbation, degraded_image, noisy_text
-from med_rlvr.schema import MedicalExample
+from med_vernier.perturbations import apply_perturbation, degraded_image, noisy_text
+from med_vernier.schema import MedicalExample
 
 
 def _checkerboard(size: int = 64) -> Image.Image:

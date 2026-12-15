@@ -3,7 +3,7 @@
 import math
 import pytest
 
-from med_rlvr.rewards import (
+from med_vernier.rewards import (
     binary_accuracy_reward,
     brier_calibrated_reward,
     format_reward,

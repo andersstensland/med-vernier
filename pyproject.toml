@@ -3,7 +3,7 @@ requires = ["setuptools>=68.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "med-rlvr"
+name = "med-vernier"
 version = "0.1.0"
 description = "Calibrated multimodal medical VLM post-training: SFT vs. Binary & Brier-Rewarded GRPO"
 readme = "README.md"
@@ -35,11 +35,11 @@ gpu = [
 ]
 
 [project.scripts]
-med-rlvr-eval = "med_rlvr.eval:main"
-med-rlvr-table = "med_rlvr.table:main"
-med-rlvr-train-sft = "med_rlvr.train_sft:main"
-med-rlvr-train-grpo = "med_rlvr.train_grpo:main"
-med-rlvr-frontier = "med_rlvr.filter_frontier:main"
+med-vernier-eval = "med_vernier.eval:main"
+med-vernier-table = "med_vernier.table:main"
+med-vernier-train-sft = "med_vernier.train_sft:main"
+med-vernier-train-grpo = "med_vernier.train_grpo:main"
+med-vernier-frontier = "med_vernier.filter_frontier:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

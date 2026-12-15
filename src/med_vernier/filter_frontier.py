@@ -1,4 +1,4 @@
-"""Capability-frontier prompt filtering (inspired by TraceMed AutoData methodology).
+"""Capability-frontier prompt filtering (pass@k active curriculum).
 
 In GRPO, prompts where all G rollouts are correct (pass@G = 1.0) or all wrong
 (pass@G = 0.0) produce identically zero group advantage — wasting GPU compute.
