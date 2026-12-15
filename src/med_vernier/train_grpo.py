@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import os
+import shutil
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import yaml
 
@@ -17,10 +19,12 @@ from .callbacks import (
 )
 from .contamination import filter_contaminated
 from .data import load_benchmark
+from .eval import adapter_targets_vision_layers, apply_max_pixels
 from .rewards import make_reward_funcs
 from .schema import read_json, write_json
 
 REWARD_MODES = ("binary", "brier", "bare_brier", "log_score")
+_INIT_MERGE_MARKER = ".init_adapter_source.json"
 
 
 def load_config(path: str | Path) -> dict[str, Any]:
@@ -30,7 +34,7 @@ def load_config(path: str | Path) -> dict[str, Any]:
 
 def validate_grpo_config(cfg: dict[str, Any]) -> None:
     """Reject incompatible Unsloth vLLM colocate + vision-LoRA configurations."""
-    fast_inference = bool(cfg.get("fast_inference", False))
+    fast_inference = bool(cfg.get("fast_inference", True))
     finetune_vision = bool(cfg.get("finetune_vision_layers", False))
     if fast_inference and finetune_vision:
         raise ValueError(
@@ -83,20 +87,82 @@ def validate_init_adapter_for_grpo(
     """Reject vision-LoRA init adapters under vLLM colocate fast_inference=True."""
     if not init_adapter or not fast_inference:
         return
-    cfg_path = Path(init_adapter) / "adapter_config.json"
-    if not cfg_path.exists():
-        return
-    adapter_cfg = read_json(cfg_path)
-    targets = adapter_cfg.get("target_modules") or []
-    if isinstance(targets, str):
-        targets = [targets]
-    vision_hints = ("visual", "vision_tower", "merger", "multi_modal_projector")
-    if any(any(h in str(m).lower() for h in vision_hints) for m in targets):
+    if adapter_targets_vision_layers(init_adapter):
         raise ValueError(
             f"Init adapter {init_adapter} targets vision-encoder layers, which are "
             "incompatible with fast_inference=True (vLLM colocate). Train SFT with "
             "finetune_vision_layers=False or disable fast_inference."
         )
+
+
+def _is_merged_init_current(merged_dir: Path, init_adapter: str | Path) -> bool:
+    """Return True iff ``merged_dir`` was atomically merged from the same resolved ``init_adapter``."""
+    marker_path = merged_dir / _INIT_MERGE_MARKER
+    if not merged_dir.is_dir() or not marker_path.is_file():
+        return False
+    try:
+        marker = read_json(marker_path)
+    except Exception:
+        return False
+    expected = str(Path(init_adapter).resolve())
+    return isinstance(marker, dict) and marker.get("init_adapter") == expected
+
+
+def _merge_init_adapter_atomically(
+    merged_dir: Path,
+    init_adapter: str | Path,
+    save_fn: Callable[[Path], None],
+) -> Path:
+    """Atomically merge ``init_adapter`` into ``merged_dir`` via ``_merged_init_model.tmp``.
+
+    Writes a marker recording the resolved ``init_adapter`` path inside the temporary directory
+    before replacing ``merged_dir``, so interrupted merges or changed ``--init-adapter`` paths
+    always trigger a clean re-merge.
+    """
+    if _is_merged_init_current(merged_dir, init_adapter):
+        return merged_dir
+
+    resolved_init = str(Path(init_adapter).resolve())
+    merged_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = merged_dir.parent / f"{merged_dir.name}.tmp"
+    backup_dir = merged_dir.parent / f"{merged_dir.name}.old"
+
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+    if backup_dir.exists():
+        shutil.rmtree(backup_dir)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        save_fn(tmp_dir)
+        write_json(tmp_dir / _INIT_MERGE_MARKER, {"init_adapter": resolved_init})
+        if merged_dir.exists():
+            os.replace(merged_dir, backup_dir)
+        os.replace(tmp_dir, merged_dir)
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+    except Exception:
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        if backup_dir.exists() and not merged_dir.exists():
+            os.replace(backup_dir, merged_dir)
+        raise
+    return merged_dir
+
+
+def _build_grpo_config(grpo_config_cls: Any, grpo_kwargs: dict[str, Any]) -> Any:
+    """Instantiate ``GRPOConfig``, dropping ``max_prompt_length`` if removed (TRL >= 0.28.0)."""
+    filtered = dict(grpo_kwargs)
+    try:
+        sig = inspect.signature(grpo_config_cls.__init__)
+        params = sig.parameters
+        accepts_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        if not accepts_var_kw and "max_prompt_length" not in params:
+            filtered.pop("max_prompt_length", None)
+    except (TypeError, ValueError):
+        pass
+    return grpo_config_cls(**filtered)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -130,6 +196,9 @@ def main(argv: list[str] | None = None) -> None:
     output_dir = args.output_dir or cfg["output_dir"]
     sync_dir = args.sync_dir or cfg.get("sync_dir")
     init_adapter = args.init_adapter or cfg.get("init_adapter")
+    fast_inference = bool(cfg.get("fast_inference", True))
+    load_in_4bit = bool(cfg.get("load_in_4bit", True))
+    validate_init_adapter_for_grpo(init_adapter, fast_inference=fast_inference)
     seed = args.seed if args.seed is not None else int(cfg.get("seed", 42))
     report_to = resolve_report_to(args.report_to, cfg)
     max_steps = args.max_steps if args.max_steps is not None else int(cfg.get("max_steps", 400))
@@ -207,26 +276,24 @@ def main(argv: list[str] | None = None) -> None:
 
     from .data import build_grpo_dataset
 
-    fast_inference = bool(cfg.get("fast_inference", True))
-    load_in_4bit = bool(cfg.get("load_in_4bit", True))
-    validate_init_adapter_for_grpo(init_adapter, fast_inference=fast_inference)
-
     model_source = cfg["model_id"]
     if init_adapter and fast_inference:
         # Merge SFT LoRA weights into a local merged checkpoint so Unsloth's vLLM
         # colocate engine + fresh GRPO LoRA hooks initialize cleanly.
         merged_dir = Path(output_dir) / "_merged_init_model"
-        if not merged_dir.exists():
+
+        def _do_init_merge(target_dir: Path) -> None:
             print(f"Merging init adapter {init_adapter} -> {merged_dir} for vLLM GRPO...")
             base_m, base_p = FastVisionModel.from_pretrained(
                 model_name=str(init_adapter),
                 max_seq_length=int(cfg.get("max_seq_length", 2048)),
                 load_in_4bit=False,
             )
-            merged_dir.mkdir(parents=True, exist_ok=True)
-            base_m.save_pretrained_merged(str(merged_dir), base_p, save_method="merged_16bit")
+            base_m.save_pretrained_merged(str(target_dir), base_p, save_method="merged_16bit")
             del base_m
             torch.cuda.empty_cache()
+
+        _merge_init_adapter_atomically(merged_dir, init_adapter, _do_init_merge)
         model_source = str(merged_dir)
 
     model, processor = FastVisionModel.from_pretrained(
@@ -238,11 +305,7 @@ def main(argv: list[str] | None = None) -> None:
         use_gradient_checkpointing="unsloth",
     )
 
-    max_pixels = cfg.get("max_pixels")
-    if max_pixels is not None:
-        img_proc = getattr(processor, "image_processor", None)
-        if img_proc is not None and hasattr(img_proc, "max_pixels"):
-            img_proc.max_pixels = int(max_pixels)
+    apply_max_pixels(processor, cfg.get("max_pixels"))
 
     if init_adapter and not fast_inference:
         from peft import PeftModel
@@ -302,7 +365,7 @@ def main(argv: list[str] | None = None) -> None:
     if scale_rewards is not None:
         grpo_kwargs["scale_rewards"] = scale_rewards
 
-    grpo_args = GRPOConfig(**grpo_kwargs)
+    grpo_args = _build_grpo_config(GRPOConfig, grpo_kwargs)
 
     callbacks = build_trainer_callbacks(
         local_dir=output_dir,
@@ -337,6 +400,34 @@ def main(argv: list[str] | None = None) -> None:
         print(f"Saved GRPO ({reward_mode}) adapter -> {final_dir} (synced -> {synced})")
     else:
         print(f"Saved GRPO ({reward_mode}) adapter -> {final_dir}")
+
+    if init_adapter and fast_inference:
+        merged_final_dir = Path(output_dir) / "final_merged_model"
+        merged_tmp_dir = Path(output_dir) / "final_merged_model.tmp"
+        if merged_tmp_dir.exists():
+            shutil.rmtree(merged_tmp_dir)
+        merged_tmp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            model.save_pretrained_merged(
+                str(merged_tmp_dir),
+                processor,
+                save_method="merged_16bit",
+            )
+            if merged_final_dir.exists():
+                shutil.rmtree(merged_final_dir)
+            os.replace(merged_tmp_dir, merged_final_dir)
+        except Exception:
+            if merged_tmp_dir.exists():
+                shutil.rmtree(merged_tmp_dir, ignore_errors=True)
+            raise
+        synced_merged = sync_final_adapter(merged_final_dir, sync_dir)
+        if synced_merged is not None:
+            print(
+                f"Saved merged SFT+GRPO ({reward_mode}) model -> {merged_final_dir} "
+                f"(synced -> {synced_merged})"
+            )
+        else:
+            print(f"Saved merged SFT+GRPO ({reward_mode}) model -> {merged_final_dir}")
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import struct
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -35,6 +36,32 @@ DEFAULT_DATASETS = [
 DEFAULT_MAX_PIXELS = 589824
 
 
+def apply_max_pixels(processor: Any, max_pixels: Optional[int]) -> Any:
+    """Apply ``max_pixels`` across Qwen2/3-VL fast and slow image processors.
+
+    ``Qwen2VLImageProcessorFast`` (transformers >= 4.57 / 5.x) resolves pixel caps from
+    ``image_processor.size["longest_edge"]`` and ignores standalone ``max_pixels`` mutations
+    when ``min_pixels`` is unset. Always update ``size["longest_edge"]`` whenever ``size``
+    is a dict in addition to setting ``max_pixels`` if present.
+    """
+    if processor is None or max_pixels is None:
+        return processor
+    px = int(max_pixels)
+    img_proc = getattr(processor, "image_processor", None)
+    if img_proc is not None:
+        size = getattr(img_proc, "size", None)
+        if isinstance(size, dict):
+            img_proc.size = {**size, "longest_edge": px}
+        if hasattr(img_proc, "max_pixels"):
+            img_proc.max_pixels = px
+    proc_size = getattr(processor, "size", None)
+    if isinstance(proc_size, dict):
+        processor.size = {**proc_size, "longest_edge": px}
+    if hasattr(processor, "max_pixels"):
+        processor.max_pixels = px
+    return processor
+
+
 def configure_processor_for_eval(
     processor: Any,
     max_pixels: Optional[int] = None,
@@ -52,11 +79,7 @@ def configure_processor_for_eval(
             tok.pad_token_id = tok.eos_token_id
 
     if max_pixels is not None:
-        img_proc = getattr(processor, "image_processor", None)
-        if img_proc is not None:
-            img_proc.max_pixels = int(max_pixels)
-        if hasattr(processor, "max_pixels"):
-            processor.max_pixels = int(max_pixels)
+        apply_max_pixels(processor, max_pixels)
     return processor
 
 
@@ -200,6 +223,7 @@ def _load_model_and_processor(
     max_pixels: Optional[int] = DEFAULT_MAX_PIXELS,
 ) -> tuple[Any, Any]:
     """Load Qwen3-VL / VLM with Unsloth FastVisionModel (falls back to HF Transformers)."""
+    validate_adapter_base_model(model_id=model_id, adapter_path=adapter_path)
     try:
         from unsloth import FastVisionModel
 
@@ -249,6 +273,9 @@ def _load_model_and_processor(
 
 
 _VISION_MODULE_HINTS = ("visual", "vision_tower", "merger", "multi_modal_projector")
+_VISION_KEY_MARKERS = tuple(f".{h}." for h in _VISION_MODULE_HINTS)
+_VISION_KEY_PREFIXES = tuple(f"{h}." for h in _VISION_MODULE_HINTS)
+_MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
 
 
 def _inspect_adapter_config(adapter_path: str | Path) -> dict[str, Any]:
@@ -258,15 +285,115 @@ def _inspect_adapter_config(adapter_path: str | Path) -> dict[str, Any]:
     return {}
 
 
-def _adapter_targets_vision_layers(adapter_cfg: dict[str, Any]) -> bool:
+def _read_safetensors_keys(path: Path) -> Optional[list[str]]:
+    """Read tensor names from a safetensors JSON header using pure stdlib (zero GPU deps)."""
+    try:
+        with path.open("rb") as fh:
+            raw_len = fh.read(8)
+            if len(raw_len) < 8:
+                return None
+            header_len = struct.unpack("<Q", raw_len)[0]
+            if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES:
+                return None
+            header_bytes = fh.read(header_len)
+            if len(header_bytes) < header_len:
+                return None
+        header = json.loads(header_bytes.decode("utf-8"))
+        if not isinstance(header, dict):
+            return None
+        return [str(k) for k in header.keys() if k != "__metadata__"]
+    except (OSError, ValueError, struct.error):
+        return None
+
+
+def _strip_negative_lookarounds(pattern: str) -> str:
+    """Remove balanced regex negative lookarounds ``(?!...)`` and ``(?<!...)``."""
+    out: list[str] = []
+    i = 0
+    n = len(pattern)
+    while i < n:
+        if pattern.startswith("(?!", i) or pattern.startswith("(?<!", i):
+            depth = 1
+            i += 3 if pattern.startswith("(?!", i) else 4
+            while i < n and depth > 0:
+                if pattern[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if pattern[i] == "(":
+                    depth += 1
+                elif pattern[i] == ")":
+                    depth -= 1
+                i += 1
+        else:
+            out.append(pattern[i])
+            i += 1
+    return "".join(out)
+
+
+def adapter_targets_vision_layers(adapter_path: str | Path) -> bool:
+    """Detect whether a LoRA adapter targets vision-encoder modules.
+
+    Inspects actual tensor keys in ``adapter_model.safetensors`` first (pure stdlib header
+    read). Falls back to ``adapter_config.json["target_modules"]`` (treating ``"all-linear"``
+    as vision-targeting and stripping negative lookarounds ``(?!...)``/``(?<!...)``) only
+    when the safetensors file is absent or unreadable.
+    """
+    adapter_dir = Path(adapter_path)
+    st_path = adapter_dir / "adapter_model.safetensors"
+    if st_path.is_file():
+        keys = _read_safetensors_keys(st_path)
+        if keys is not None:
+            for key in keys:
+                lowered = key.lower()
+                if lowered.startswith(_VISION_KEY_PREFIXES) or any(
+                    marker in lowered for marker in _VISION_KEY_MARKERS
+                ):
+                    return True
+            return False
+
+    adapter_cfg = _inspect_adapter_config(adapter_dir)
     targets = adapter_cfg.get("target_modules") or []
     if isinstance(targets, str):
         targets = [targets]
     for mod in targets:
-        lowered = str(mod).lower()
-        if any(hint in lowered for hint in _VISION_MODULE_HINTS):
+        raw = str(mod).strip()
+        if raw.lower() == "all-linear":
+            return True
+        stripped = _strip_negative_lookarounds(raw).lower()
+        if any(hint in stripped for hint in _VISION_MODULE_HINTS):
             return True
     return False
+
+
+def validate_adapter_base_model(
+    model_id: str,
+    adapter_path: Optional[str | Path],
+) -> None:
+    """Fail loudly if an adapter trained on ``_merged_init_model`` is evaluated on unmerged base."""
+    if not adapter_path:
+        return
+    adapter_cfg = _inspect_adapter_config(adapter_path)
+    base_model = adapter_cfg.get("base_model_name_or_path")
+    if not base_model:
+        return
+    base_str = str(base_model).strip()
+    model_str = str(model_id).strip()
+    if "_merged_init_model" not in base_str:
+        return
+    if model_str == base_str:
+        return
+    try:
+        if Path(model_str).exists() and Path(base_str).exists():
+            if Path(model_str).resolve() == Path(base_str).resolve():
+                return
+    except OSError:
+        pass
+    raise ValueError(
+        f"Adapter at {adapter_path} was trained on merged init checkpoint {base_str!r}, "
+        f"which does not match --model {model_str!r}. Evaluating this adapter on an unmerged "
+        "base model would silently drop the init-adapter (SFT/RFT) weights. Evaluate the "
+        "saved 'final_merged_model' directory as --model without --adapter instead."
+    )
 
 
 def _build_vllm_kwargs(
@@ -287,8 +414,9 @@ def _build_vllm_kwargs(
         llm_kwargs["mm_processor_kwargs"] = {"max_pixels": int(max_pixels)}
 
     if adapter_path:
+        validate_adapter_base_model(model_id=model_id, adapter_path=adapter_path)
         adapter_cfg = _inspect_adapter_config(adapter_path)
-        if _adapter_targets_vision_layers(adapter_cfg):
+        if adapter_targets_vision_layers(adapter_path):
             raise ValueError(
                 f"Adapter at {adapter_path} targets vision-encoder modules which vLLM "
                 "LoRA serving does not support. Use --backend hf or merge the adapter first."
@@ -662,6 +790,7 @@ def _print_comparison(
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_eval_args(argv)
+    validate_adapter_base_model(model_id=args.model, adapter_path=args.adapter)
 
     out_path = Path(args.output)
     preds_path = out_path.with_name(f"{out_path.stem}_predictions.jsonl")

@@ -306,7 +306,7 @@ def _get_column_values(ds: Any, col: str) -> Optional[list[Any]]:
             return list(ds[col])
         return None
     if isinstance(ds, Sequence) and len(ds) > 0 and isinstance(ds[0], dict):
-        if col in ds[0]:
+        if any(col in row for row in ds):
             return [row.get(col) for row in ds]
     return None
 
@@ -643,10 +643,19 @@ def load_benchmark(
                 )
             )
 
-    if name == "medxpertqa_mm_test" and len(selected_indices) > 0 and not examples:
+    zip_dirs: dict[str, Optional[Path]] = {
+        "slake_train": slake_dir,
+        "slake_test": slake_dir,
+        "omnimedvqa_train": omnimed_dir,
+        "omnimedvqa_id_test": omnimed_dir,
+        "omnimedvqa_ood_test": omnimed_dir,
+        "pmc_vqa_train": pmcvqa_dir,
+        "medxpertqa_mm_test": medxpert_dir,
+    }
+    if name in zip_dirs and len(selected_indices) > 0 and not examples:
         raise RuntimeError(
-            "MedXpertQA loaded 0 multimodal rows despite non-empty dataset; "
-            f"verify extracted images under {medxpert_dir}."
+            f"{name} loaded 0 multimodal rows despite {len(selected_indices)} selected rows; "
+            f"verify extracted images under {zip_dirs[name]}."
         )
 
     return examples
@@ -825,14 +834,26 @@ def build_grpo_record(
     }
 
 
+def _example_images_list(example: MedicalExample) -> list[Any]:
+    if getattr(example, "images", None):
+        return [img for img in example.images if img is not None]
+    if example.image is not None:
+        return [example.image]
+    return []
+
+
 def build_grpo_dataset(
     examples: Sequence[MedicalExample],
     include_confidence: bool = True,
 ) -> Any:
     """Build a PyArrow-safe HF Dataset for GRPOTrainer with embed_pil=False prompts.
 
-    For text-only pools (no example carries an image), omits the ``image`` column
-    so VLM GRPOTrainer multimodal checks are not tripped by an all-None Image column.
+    - For text-only pools (no example carries an image), omits ``image``/``images`` so VLM
+      GRPOTrainer multimodal checks are not tripped by an all-None Image column.
+    - When any example carries >1 image (e.g. MedXpertQA-MM), emits an ``images`` column
+      (``Sequence(HFImage())``) so TRL ``prepare_multimodal_messages`` image-count parity
+      matches every ``{"type": "image"}`` placeholder in ``prompt``.
+    - Otherwise emits singular ``image`` (``HFImage()``).
     """
     from datasets import Dataset, Image as HFImage
 
@@ -840,7 +861,9 @@ def build_grpo_dataset(
         build_grpo_record(ex, include_confidence=include_confidence, embed_pil=False)
         for ex in examples
     ]
-    has_any_image = any(r["image"] is not None for r in rows)
+    row_images = [_example_images_list(ex) for ex in examples]
+    has_any_image = any(bool(imgs) for imgs in row_images)
+    has_multi_image = any(len(imgs) > 1 for imgs in row_images)
     columns: dict[str, list[Any]] = {
         "id": [r["id"] for r in rows],
         "dataset": [r["dataset"] for r in rows],
@@ -849,9 +872,16 @@ def build_grpo_dataset(
         "answer_type": [r["answer_type"] for r in rows],
         "valid_choices": [r["valid_choices"] for r in rows],
     }
+    if has_multi_image:
+        from datasets import Sequence as HFSequence
+
+        columns["images"] = row_images
+        ds = Dataset.from_dict(columns)
+        ds = ds.cast_column("images", HFSequence(HFImage()))
+        return ds
     if has_any_image:
-        columns["image"] = [r["image"] for r in rows]
-    ds = Dataset.from_dict(columns)
-    if has_any_image:
+        columns["image"] = [imgs[0] if imgs else None for imgs in row_images]
+        ds = Dataset.from_dict(columns)
         ds = ds.cast_column("image", HFImage())
-    return ds
+        return ds
+    return Dataset.from_dict(columns)

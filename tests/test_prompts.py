@@ -435,3 +435,143 @@ def test_build_grpo_dataset_schema_and_image_cast(
     assert len(ds.cast_calls) == 1
     assert ds.cast_calls[0][0] == "image"
     assert isinstance(ds.cast_calls[0][1], _FakeHFImage)
+
+
+def test_build_grpo_dataset_multi_image_uses_images_sequence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+    from med_vernier.data import build_grpo_dataset
+
+    class _FakeHFImage:
+        pass
+
+    class _FakeHFSequence:
+        def __init__(self, feature: Any) -> None:
+            self.feature = feature
+
+    class _FakeDataset:
+        def __init__(self, cols: dict[str, list[Any]]) -> None:
+            self.cols = cols
+            self.cast_calls: list[tuple[str, Any]] = []
+
+        @classmethod
+        def from_dict(cls, cols: dict[str, list[Any]]) -> "_FakeDataset":
+            return cls(cols)
+
+        def cast_column(self, col: str, feature: Any) -> "_FakeDataset":
+            self.cast_calls.append((col, feature))
+            return self
+
+    fake_datasets = types.SimpleNamespace(
+        Dataset=_FakeDataset, Image=_FakeHFImage, Sequence=_FakeHFSequence
+    )
+    monkeypatch.setitem(sys.modules, "datasets", fake_datasets)
+
+    img1 = Image.new("RGB", (16, 16), color=(10, 20, 30))
+    img2 = Image.new("RGB", (16, 16), color=(40, 50, 60))
+    multi_ex = MedicalExample(
+        id="mx1",
+        dataset="medxpertqa_mm_test",
+        modality="multimodal",
+        question="Compare both scans.",
+        answer="A",
+        answer_type="mcq",
+        choices={"A": "Same", "B": "Different"},
+        images=[img1, img2],
+    )
+    single_ex = MedicalExample(
+        id="sq1",
+        dataset="vqa_rad_train",
+        modality="multimodal",
+        question="Is this normal?",
+        answer="yes",
+        answer_type="yesno",
+        image=img1,
+    )
+    txt_ex = MedicalExample(
+        id="tx1",
+        dataset="medqa_train",
+        modality="text",
+        question="Q?",
+        answer="A",
+        answer_type="mcq",
+        choices={"A": "x", "B": "y"},
+    )
+
+    ds = build_grpo_dataset([multi_ex, single_ex, txt_ex], include_confidence=True)
+    assert "images" in ds.cols
+    assert "image" not in ds.cols
+    assert ds.cols["images"] == [[img1, img2], [img1], []]
+    # Placeholder parity matches image counts (2, 1, 0)
+    placeholder_counts = [
+        sum(1 for item in prompt[1]["content"] if item.get("type") == "image")
+        for prompt in ds.cols["prompt"]
+    ]
+    assert placeholder_counts == [2, 1, 0]
+    assert len(ds.cast_calls) == 1
+    assert ds.cast_calls[0][0] == "images"
+    assert isinstance(ds.cast_calls[0][1], _FakeHFSequence)
+    assert isinstance(ds.cast_calls[0][1].feature, _FakeHFImage)
+
+
+def test_zip_backed_datasets_raise_runtime_error_on_zero_resolved_rows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+    import types
+    from med_vernier.data import _get_column_values, load_benchmark
+
+    # _get_column_values checks any(col in row for row in ds) when ds[0] lacks col
+    assert _get_column_values([{"a": 1}, {"a": 2, "modality": "CT"}], "modality") == [
+        None,
+        "CT",
+    ]
+
+    empty_img_dir = tmp_path / "empty_imgs"
+    empty_img_dir.mkdir()
+
+    fake_datasets = types.SimpleNamespace(
+        load_dataset=lambda *a, **kw: [
+            {"question": "Q?", "answer": "yes", "q_lang": "en", "img_name": "missing.jpg"}
+        ]
+    )
+    monkeypatch.setitem(sys.modules, "datasets", fake_datasets)
+    monkeypatch.setattr("med_vernier.data._ensure_hf_zip_dir", lambda *a, **kw: empty_img_dir)
+
+    with pytest.raises(RuntimeError, match="slake_train loaded 0 multimodal rows"):
+        load_benchmark("slake_train", cache_dir=tmp_path)
+
+    # Also verify pmc_vqa_train and omnimedvqa_train guards
+    fake_pmc = types.SimpleNamespace(
+        load_dataset=lambda *a, **kw: [
+            {
+                "Question": "What is shown?",
+                "Choice A": "A: Normal",
+                "Choice B": "B: Abnormal",
+                "Answer_label": "A",
+                "Figure_path": "missing_fig.jpg",
+            }
+        ]
+    )
+    monkeypatch.setitem(sys.modules, "datasets", fake_pmc)
+    with pytest.raises(RuntimeError, match="pmc_vqa_train loaded 0 multimodal rows"):
+        load_benchmark("pmc_vqa_train", cache_dir=tmp_path)
+
+    monkeypatch.setattr(
+        "med_vernier.data._load_omnimedvqa_rows_from_dir",
+        lambda _dir: [
+            {
+                "question_id": "q1",
+                "question": "Modality?",
+                "gt_answer": "CT",
+                "option_A": "CT",
+                "option_B": "MRI",
+                "modality_type": "CT",
+                "image_path": "missing_omni.png",
+            }
+        ],
+    )
+    with pytest.raises(RuntimeError, match="omnimedvqa_train loaded 0 multimodal rows"):
+        load_benchmark("omnimedvqa_train", cache_dir=tmp_path)

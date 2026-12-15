@@ -17,6 +17,7 @@ from .callbacks import (
 )
 from .contamination import filter_contaminated
 from .data import build_sft_record, load_benchmark
+from .eval import apply_max_pixels
 from .schema import read_jsonl, write_json
 
 
@@ -126,11 +127,7 @@ def main(argv: list[str] | None = None) -> None:
         use_gradient_checkpointing="unsloth",
     )
 
-    max_pixels = cfg.get("max_pixels")
-    if max_pixels is not None:
-        img_proc = getattr(tokenizer, "image_processor", None)
-        if img_proc is not None and hasattr(img_proc, "max_pixels"):
-            img_proc.max_pixels = int(max_pixels)
+    apply_max_pixels(tokenizer, cfg.get("max_pixels"))
 
     model = FastVisionModel.get_peft_model(
         model,

@@ -120,6 +120,9 @@ def test_atomic_drive_sync_callback_copies_and_prunes(tmp_path: Path) -> None:
 def test_validate_grpo_config_rejects_fast_inference_with_vision_lora() -> None:
     with pytest.raises(ValueError, match="fast_inference=True"):
         validate_grpo_config({"fast_inference": True, "finetune_vision_layers": True})
+    # fast_inference defaults to True, so omitting it with finetune_vision_layers=True must fail
+    with pytest.raises(ValueError, match="fast_inference=True"):
+        validate_grpo_config({"finetune_vision_layers": True})
 
     # Allowed combinations
     validate_grpo_config({"fast_inference": True, "finetune_vision_layers": False})
@@ -430,3 +433,179 @@ def test_table_paired_pvalues_filters_sample_idx_zero(tmp_path: Path) -> None:
     )
     pvals = _paired_pvalues(base_p, arm_p)
     assert pvals["vqa_rad_test"] == 1.0
+
+
+def _write_fake_safetensors(path: Path, keys: list[str]) -> None:
+    import json
+    import struct
+
+    header = {
+        k: {"dtype": "F16", "shape": [1], "data_offsets": [0, 2]} for k in keys
+    }
+    header_bytes = json.dumps(header).encode("utf-8")
+    path.write_bytes(struct.pack("<Q", len(header_bytes)) + header_bytes + b"\x00\x00")
+
+
+def test_adapter_targets_vision_layers_safetensors_and_regex_fallback(tmp_path: Path) -> None:
+    from med_vernier.eval import adapter_targets_vision_layers
+    from med_vernier.schema import write_json
+
+    # 1. Safetensors header with vision keys overrides short leaf-name target_modules
+    vis_st = tmp_path / "vis_st"
+    vis_st.mkdir()
+    write_json(vis_st / "adapter_config.json", {"target_modules": ["qkv", "proj"]})
+    _write_fake_safetensors(
+        vis_st / "adapter_model.safetensors",
+        [
+            "base_model.model.visual.blocks.0.attn.qkv.lora_A.weight",
+            "base_model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight",
+        ],
+    )
+    assert adapter_targets_vision_layers(vis_st) is True
+
+    # 2. Safetensors header with language-only keys returns False even if config mentions vision
+    lang_st = tmp_path / "lang_st"
+    lang_st.mkdir()
+    write_json(lang_st / "adapter_config.json", {"target_modules": "all-linear"})
+    _write_fake_safetensors(
+        lang_st / "adapter_model.safetensors",
+        ["base_model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight"],
+    )
+    assert adapter_targets_vision_layers(lang_st) is False
+
+    # 3. Fallback (no safetensors): negative lookahead/lookbehind must NOT false-positive
+    neg_regex = tmp_path / "neg_regex"
+    neg_regex.mkdir()
+    write_json(
+        neg_regex / "adapter_config.json",
+        {"target_modules": r"^(?!.*(?:visual|vision_tower|merger)).*(?<!multi_modal_projector)q_proj$"},
+    )
+    assert adapter_targets_vision_layers(neg_regex) is False
+
+    # 4. Fallback (no safetensors): "all-linear" is treated as vision-targeting
+    all_lin = tmp_path / "all_lin"
+    all_lin.mkdir()
+    write_json(all_lin / "adapter_config.json", {"target_modules": "all-linear"})
+    assert adapter_targets_vision_layers(all_lin) is True
+
+
+def test_apply_max_pixels_updates_qwen3_vl_size_longest_edge() -> None:
+    from med_vernier.eval import apply_max_pixels
+
+    # Qwen3-VL Qwen2VLImageProcessorFast on transformers 5.x (no max_pixels attr)
+    orig_size = {"shortest_edge": 65536, "longest_edge": 16777216}
+    img_proc_fast = SimpleNamespace(size=orig_size)
+    proc_fast = SimpleNamespace(image_processor=img_proc_fast)
+
+    apply_max_pixels(proc_fast, 589824)
+    assert img_proc_fast.size == {"shortest_edge": 65536, "longest_edge": 589824}
+    assert orig_size["longest_edge"] == 16777216  # did not mutate original dict in place
+
+    # Transformers 4.57 variant with both size dict and max_pixels attribute
+    img_proc_457 = SimpleNamespace(
+        size={"shortest_edge": 65536, "longest_edge": 16777216},
+        max_pixels=None,
+    )
+    proc_457 = SimpleNamespace(image_processor=img_proc_457)
+    apply_max_pixels(proc_457, 400000)
+    assert img_proc_457.size == {"shortest_edge": 65536, "longest_edge": 400000}
+    assert img_proc_457.max_pixels == 400000
+
+
+def test_build_grpo_config_guards_max_prompt_length_for_trl_028() -> None:
+    from med_vernier.train_grpo import _build_grpo_config
+
+    class _OldGRPOConfig:
+        def __init__(self, output_dir: str, max_prompt_length: int = 512) -> None:
+            self.output_dir = output_dir
+            self.max_prompt_length = max_prompt_length
+
+    class _NewGRPOConfig:
+        def __init__(self, output_dir: str) -> None:
+            self.output_dir = output_dir
+
+    old_cfg = _build_grpo_config(
+        _OldGRPOConfig, {"output_dir": "/tmp/run", "max_prompt_length": 1024}
+    )
+    assert old_cfg.max_prompt_length == 1024
+
+    new_cfg = _build_grpo_config(
+        _NewGRPOConfig, {"output_dir": "/tmp/run", "max_prompt_length": 1024}
+    )
+    assert new_cfg.output_dir == "/tmp/run"
+    assert not hasattr(new_cfg, "max_prompt_length")
+
+
+def test_validate_adapter_base_model_catches_merged_init_mismatch(tmp_path: Path) -> None:
+    from med_vernier.eval import _build_vllm_kwargs, validate_adapter_base_model
+    from med_vernier.schema import write_json
+
+    adapter_dir = tmp_path / "grpo_adapter"
+    adapter_dir.mkdir()
+    merged_base = tmp_path / "run1" / "_merged_init_model"
+    write_json(
+        adapter_dir / "adapter_config.json",
+        {
+            "r": 16,
+            "target_modules": ["q_proj", "v_proj"],
+            "base_model_name_or_path": str(merged_base),
+        },
+    )
+
+    with pytest.raises(ValueError, match="final_merged_model"):
+        validate_adapter_base_model("Qwen/Qwen3-VL-4B-Instruct", adapter_dir)
+
+    with pytest.raises(ValueError, match="final_merged_model"):
+        _build_vllm_kwargs("Qwen/Qwen3-VL-4B-Instruct", adapter_path=str(adapter_dir))
+
+    # Matching _merged_init_model path is allowed
+    validate_adapter_base_model(str(merged_base), adapter_dir)
+
+    # Normal HF base model (including Unsloth 4-bit alias) is allowed
+    normal_adapter = tmp_path / "sft_adapter"
+    normal_adapter.mkdir()
+    write_json(
+        normal_adapter / "adapter_config.json",
+        {"base_model_name_or_path": "unsloth/qwen3-vl-4b-instruct-unsloth-bnb-4bit"},
+    )
+    validate_adapter_base_model("Qwen/Qwen3-VL-4B-Instruct", normal_adapter)
+
+
+def test_merge_init_adapter_atomically_marker_and_remerge(tmp_path: Path) -> None:
+    from med_vernier.train_grpo import _merge_init_adapter_atomically
+
+    merged_dir = tmp_path / "_merged_init_model"
+    init_a = tmp_path / "sft_a"
+    init_b = tmp_path / "sft_b"
+    init_a.mkdir()
+    init_b.mkdir()
+
+    calls: list[str] = []
+
+    def _fake_save(tag: str):
+        def _fn(target: Path) -> None:
+            calls.append(tag)
+            (target / "weights.bin").write_text(tag, encoding="utf-8")
+
+        return _fn
+
+    # First merge creates merged_dir with marker
+    _merge_init_adapter_atomically(merged_dir, init_a, _fake_save("a1"))
+    assert calls == ["a1"]
+    assert (merged_dir / "weights.bin").read_text(encoding="utf-8") == "a1"
+    assert not (tmp_path / "_merged_init_model.tmp").exists()
+
+    # Re-running with same init_adapter skips merge
+    _merge_init_adapter_atomically(merged_dir, init_a, _fake_save("a2"))
+    assert calls == ["a1"]
+
+    # Changing init_adapter triggers clean re-merge
+    _merge_init_adapter_atomically(merged_dir, init_b, _fake_save("b1"))
+    assert calls == ["a1", "b1"]
+    assert (merged_dir / "weights.bin").read_text(encoding="utf-8") == "b1"
+
+    # Missing marker (simulating interrupted merge) triggers re-merge
+    (merged_dir / ".init_adapter_source.json").unlink()
+    _merge_init_adapter_atomically(merged_dir, init_b, _fake_save("b2"))
+    assert calls == ["a1", "b1", "b2"]
+    assert (merged_dir / "weights.bin").read_text(encoding="utf-8") == "b2"
