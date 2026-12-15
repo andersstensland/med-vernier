@@ -53,12 +53,18 @@ def apply_max_pixels(processor: Any, max_pixels: Optional[int]) -> Any:
         if isinstance(size, dict):
             img_proc.size = {**size, "longest_edge": px}
         if hasattr(img_proc, "max_pixels"):
-            img_proc.max_pixels = px
+            try:
+                img_proc.max_pixels = px
+            except AttributeError:
+                pass
     proc_size = getattr(processor, "size", None)
     if isinstance(proc_size, dict):
         processor.size = {**proc_size, "longest_edge": px}
     if hasattr(processor, "max_pixels"):
-        processor.max_pixels = px
+        try:
+            processor.max_pixels = px
+        except AttributeError:
+            pass
     return processor
 
 

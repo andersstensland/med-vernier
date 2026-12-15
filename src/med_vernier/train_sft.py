@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import os
 from pathlib import Path
 from typing import Any, Optional
@@ -47,6 +48,24 @@ def _save_resolved_config(
     if sync_dir is not None:
         atomic_copy_file(out_path, Path(sync_dir) / "config_resolved.yaml")
     return out_path
+
+
+def _build_sft_config(sft_config_cls: Any, sft_kwargs: dict[str, Any]) -> Any:
+    """Instantiate SFTConfig across transformers 4.x/5.x (warmup_ratio -> warmup_steps)."""
+    filtered = dict(sft_kwargs)
+    try:
+        sig = inspect.signature(sft_config_cls.__init__)
+        params = sig.parameters
+        accepts_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        if not accepts_var_kw and "warmup_ratio" not in params and "warmup_ratio" in filtered:
+            ratio = filtered.pop("warmup_ratio")
+            if "warmup_steps" in params and "warmup_steps" not in filtered:
+                filtered["warmup_steps"] = ratio
+    except (TypeError, ValueError):
+        pass
+    return sft_config_cls(**filtered)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -167,27 +186,30 @@ def main(argv: list[str] | None = None) -> None:
 
     FastVisionModel.for_training(model)
     use_bf16 = bool(torch.cuda.is_bf16_supported())
-    sft_args = SFTConfig(
-        output_dir=output_dir,
-        per_device_train_batch_size=int(cfg.get("per_device_train_batch_size", 2)),
-        gradient_accumulation_steps=int(cfg.get("gradient_accumulation_steps", 8)),
-        learning_rate=float(cfg.get("learning_rate", 2e-4)),
-        num_train_epochs=float(cfg.get("num_train_epochs", 2.0)),
-        max_steps=max_steps,
-        max_length=max_seq_length,
-        warmup_ratio=float(cfg.get("warmup_ratio", 0.05)),
-        lr_scheduler_type=str(cfg.get("lr_scheduler_type", "cosine")),
-        logging_steps=int(cfg.get("logging_steps", 10)),
-        save_steps=int(cfg.get("save_steps", 50)),
-        save_total_limit=save_total_limit,
-        bf16=use_bf16,
-        fp16=not use_bf16,
-        optim="adamw_8bit",
-        seed=seed,
-        remove_unused_columns=False,
-        dataset_text_field="",
-        dataset_kwargs={"skip_prepare_dataset": True},
-        report_to=report_to,
+    sft_args = _build_sft_config(
+        SFTConfig,
+        {
+            "output_dir": output_dir,
+            "per_device_train_batch_size": int(cfg.get("per_device_train_batch_size", 2)),
+            "gradient_accumulation_steps": int(cfg.get("gradient_accumulation_steps", 8)),
+            "learning_rate": float(cfg.get("learning_rate", 2e-4)),
+            "num_train_epochs": float(cfg.get("num_train_epochs", 2.0)),
+            "max_steps": max_steps,
+            "max_length": max_seq_length,
+            "warmup_ratio": float(cfg.get("warmup_ratio", 0.05)),
+            "lr_scheduler_type": str(cfg.get("lr_scheduler_type", "cosine")),
+            "logging_steps": int(cfg.get("logging_steps", 10)),
+            "save_steps": int(cfg.get("save_steps", 50)),
+            "save_total_limit": save_total_limit,
+            "bf16": use_bf16,
+            "fp16": not use_bf16,
+            "optim": "adamw_8bit",
+            "seed": seed,
+            "remove_unused_columns": False,
+            "dataset_text_field": "",
+            "dataset_kwargs": {"skip_prepare_dataset": True},
+            "report_to": report_to,
+        },
     )
 
     callbacks = build_trainer_callbacks(

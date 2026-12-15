@@ -511,6 +511,42 @@ def test_apply_max_pixels_updates_qwen3_vl_size_longest_edge() -> None:
     assert img_proc_457.size == {"shortest_edge": 65536, "longest_edge": 400000}
     assert img_proc_457.max_pixels == 400000
 
+    # Transformers 5.18+ variant where max_pixels is a read-only @property backed by size
+    class _ReadOnlyMaxPixelsImgProc:
+        def __init__(self) -> None:
+            self.size = {"shortest_edge": 65536, "longest_edge": 16777216}
+
+        @property
+        def max_pixels(self) -> int:
+            return self.size["longest_edge"]
+
+    img_proc_ro = _ReadOnlyMaxPixelsImgProc()
+    proc_ro = SimpleNamespace(image_processor=img_proc_ro)
+    apply_max_pixels(proc_ro, 589824)
+    assert img_proc_ro.size == {"shortest_edge": 65536, "longest_edge": 589824}
+    assert img_proc_ro.max_pixels == 589824
+
+
+def test_build_sft_config_maps_warmup_ratio_for_transformers_5x() -> None:
+    from med_vernier.train_sft import _build_sft_config
+
+    class _OldSFTConfig:
+        def __init__(self, output_dir: str, warmup_ratio: float = 0.0) -> None:
+            self.output_dir = output_dir
+            self.warmup_ratio = warmup_ratio
+
+    class _NewSFTConfig:
+        def __init__(self, output_dir: str, warmup_steps: float = 0.0) -> None:
+            self.output_dir = output_dir
+            self.warmup_steps = warmup_steps
+
+    old_cfg = _build_sft_config(_OldSFTConfig, {"output_dir": "/tmp/run", "warmup_ratio": 0.05})
+    assert old_cfg.warmup_ratio == 0.05
+
+    new_cfg = _build_sft_config(_NewSFTConfig, {"output_dir": "/tmp/run", "warmup_ratio": 0.05})
+    assert new_cfg.warmup_steps == 0.05
+    assert not hasattr(new_cfg, "warmup_ratio")
+
 
 def test_build_grpo_config_guards_max_prompt_length_for_trl_028() -> None:
     from med_vernier.train_grpo import _build_grpo_config
