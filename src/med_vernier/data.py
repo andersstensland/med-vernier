@@ -173,23 +173,28 @@ def _parse_options(raw_opts: Any) -> Optional[dict[str, str]]:
     return None
 
 
-def _ensure_medxpert_images_dir(cache_dir: Path) -> Path:
-    """Download and extract MedXpertQA images.zip from HF Hub, raising on failure."""
+def _ensure_hf_zip_dir(
+    repo_id: str,
+    filename: str,
+    subdir_name: str,
+    cache_dir: Path,
+) -> Path:
+    """Download and extract a dataset zip archive from HF Hub, raising on failure."""
     from huggingface_hub import hf_hub_download
 
-    target_dir = cache_dir / "medxpertqa_mm_images"
+    target_dir = cache_dir / subdir_name
     if target_dir.exists() and any(target_dir.iterdir()):
         return target_dir
 
     try:
         zip_path = hf_hub_download(
-            repo_id="TsinghuaC3I/MedXpertQA",
-            filename="images.zip",
+            repo_id=repo_id,
+            filename=filename,
             repo_type="dataset",
         )
     except Exception as exc:
         raise RuntimeError(
-            f"Failed to download TsinghuaC3I/MedXpertQA images.zip: {exc}"
+            f"Failed to download {repo_id} {filename}: {exc}"
         ) from exc
 
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -198,14 +203,73 @@ def _ensure_medxpert_images_dir(cache_dir: Path) -> Path:
             zf.extractall(target_dir)
     except Exception as exc:
         raise RuntimeError(
-            f"Failed to extract MedXpertQA images.zip to {target_dir}: {exc}"
+            f"Failed to extract {repo_id} {filename} to {target_dir}: {exc}"
         ) from exc
 
     if not any(target_dir.iterdir()):
         raise RuntimeError(
-            f"MedXpertQA images.zip extracted to {target_dir} but directory is empty."
+            f"{repo_id} {filename} extracted to {target_dir} but directory is empty."
         )
     return target_dir
+
+
+def _ensure_medxpert_images_dir(cache_dir: Path) -> Path:
+    """Download and extract MedXpertQA images.zip from HF Hub, raising on failure."""
+    return _ensure_hf_zip_dir(
+        "TsinghuaC3I/MedXpertQA", "images.zip", "medxpertqa_mm_images", cache_dir
+    )
+
+
+def _resolve_image_in_dir(
+    rel_path: Optional[str],
+    base_dir: Optional[Path],
+    extra_subdirs: Sequence[str] = ("images", "imgs"),
+) -> tuple[Optional[Image.Image], Optional[str]]:
+    """Resolve a relative image filename inside an extracted archive directory."""
+    if not rel_path or base_dir is None:
+        return None, rel_path
+    clean = str(rel_path).lstrip("/")
+    candidates = [base_dir / clean]
+    for sub in extra_subdirs:
+        candidates.append(base_dir / sub / clean)
+    for cand in candidates:
+        if cand.exists() and cand.is_file():
+            return Image.open(cand).convert("RGB"), str(cand)
+    return None, str(rel_path)
+
+
+def _load_omnimedvqa_rows_from_dir(root_dir: Path) -> list[dict[str, Any]]:
+    """Load OmniMedVQA QA rows from extracted OmniMedVQA.zip JSON files."""
+    import json
+
+    qa_roots = [
+        root_dir / "QA_information" / "Open-access",
+        root_dir / "OmniMedVQA" / "QA_information" / "Open-access",
+        root_dir,
+    ]
+    json_files: list[Path] = []
+    for qr in qa_roots:
+        if qr.exists():
+            found = sorted(qr.rglob("*.json"))
+            if found:
+                json_files = found
+                break
+    if not json_files:
+        raise RuntimeError(
+            f"No OmniMedVQA JSON files found under {root_dir}"
+        )
+
+    rows: list[dict[str, Any]] = []
+    for jf in json_files:
+        with jf.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, list):
+            rows.extend(item for item in data if isinstance(item, dict))
+        elif isinstance(data, dict):
+            rows.append(data)
+    if not rows:
+        raise RuntimeError(f"OmniMedVQA JSON files under {root_dir} contained 0 rows")
+    return rows
 
 
 def _resolve_medxpert_images(
@@ -384,16 +448,43 @@ def load_benchmark(
     from datasets import load_dataset
 
     spec = DATASET_REGISTRY[name]
-    ds = load_dataset(
-        spec["hf_id"],
-        spec["config"],
-        split=spec["split"],
-        revision=spec["revision"],
-    )
+    cache_path = Path(cache_dir)
 
     medxpert_dir: Optional[Path] = None
-    if name == "medxpertqa_mm_test":
-        medxpert_dir = _ensure_medxpert_images_dir(Path(cache_dir))
+    slake_dir: Optional[Path] = None
+    omnimed_dir: Optional[Path] = None
+    pmcvqa_dir: Optional[Path] = None
+
+    if name in {"omnimedvqa_train", "omnimedvqa_id_test", "omnimedvqa_ood_test"}:
+        # foreverbeliever/OmniMedVQA hosts OmniMedVQA.zip (no parquet viewer)
+        omnimed_dir = _ensure_hf_zip_dir(
+            spec["hf_id"], "OmniMedVQA.zip", "omnimedvqa", cache_path
+        )
+        ds: Any = _load_omnimedvqa_rows_from_dir(omnimed_dir)
+    elif name == "pmc_vqa_train":
+        # Pin train.csv to avoid schema conflict with train_2.csv
+        ds = load_dataset(
+            spec["hf_id"],
+            data_files="train.csv",
+            split=spec["split"],
+            revision=spec["revision"],
+        )
+        pmcvqa_dir = _ensure_hf_zip_dir(
+            spec["hf_id"], "images.zip", "pmc_vqa_images", cache_path
+        )
+    else:
+        ds = load_dataset(
+            spec["hf_id"],
+            spec["config"],
+            split=spec["split"],
+            revision=spec["revision"],
+        )
+        if name == "medxpertqa_mm_test":
+            medxpert_dir = _ensure_medxpert_images_dir(cache_path)
+        elif name in {"slake_train", "slake_test"}:
+            slake_dir = _ensure_hf_zip_dir(
+                spec["hf_id"], "imgs.zip", "slake_images", cache_path
+            )
 
     selected_indices = _select_indices_before_decode(
         name=name, ds=ds, limit=limit, seed=seed, closed_only=closed_only
@@ -414,12 +505,22 @@ def load_benchmark(
             "slake_train",
             "slake_test",
         }:
+            if name in {"slake_train", "slake_test"}:
+                q_lang = str(row.get("q_lang", "en")).strip().lower()
+                if q_lang and q_lang != "en":
+                    continue
             ans = str(row["answer"]).strip().lower()
             is_yesno = ans in {"yes", "no"}
             if closed_only and not is_yesno:
                 continue
             img = _to_rgb(row.get("image"))
             img_path = str(row["img_name"]) if row.get("img_name") else None
+            if img is None and slake_dir is not None and img_path:
+                img, img_path = _resolve_image_in_dir(
+                    img_path, slake_dir, extra_subdirs=("imgs", "images")
+                )
+            if name in {"slake_train", "slake_test"} and img is None:
+                continue
             examples.append(
                 MedicalExample(
                     id=f"{name}_{idx}",
@@ -435,6 +536,17 @@ def load_benchmark(
             )
         elif name in {"omnimedvqa_train", "omnimedvqa_id_test", "omnimedvqa_ood_test"}:
             choices, ans = _extract_omnimedvqa_choices_and_answer(row)
+            img = _to_rgb(row.get("image"))
+            raw_img_path = str(row["image_path"]) if row.get("image_path") else None
+            img_path = raw_img_path
+            if img is None and omnimed_dir is not None and raw_img_path:
+                img, img_path = _resolve_image_in_dir(
+                    raw_img_path,
+                    omnimed_dir,
+                    extra_subdirs=("OmniMedVQA", "Images", "OmniMedVQA/Images"),
+                )
+            if img is None:
+                continue
             examples.append(
                 MedicalExample(
                     id=str(row.get("question_id", f"{name}_{idx}")),
@@ -444,8 +556,8 @@ def load_benchmark(
                     answer=ans,
                     answer_type="mcq",
                     choices=choices,
-                    image=_to_rgb(row.get("image")),
-                    image_path=str(row["image_path"]) if row.get("image_path") else None,
+                    image=img,
+                    image_path=img_path,
                     metadata={
                         "source_idx": idx,
                         "modality_type": row.get("modality_type", row.get("modality")),
@@ -455,6 +567,15 @@ def load_benchmark(
             )
         elif name == "pmc_vqa_train":
             choices, ans = _extract_pmcvqa_choices_and_answer(row)
+            img = _to_rgb(row.get("image"))
+            raw_fig = str(row["Figure_path"]) if row.get("Figure_path") else None
+            img_path = raw_fig
+            if img is None and pmcvqa_dir is not None and raw_fig:
+                img, img_path = _resolve_image_in_dir(
+                    raw_fig, pmcvqa_dir, extra_subdirs=("images", "figures")
+                )
+            if img is None:
+                continue
             examples.append(
                 MedicalExample(
                     id=str(row.get("index", f"{name}_{idx}")),
@@ -464,8 +585,8 @@ def load_benchmark(
                     answer=ans,
                     answer_type="mcq",
                     choices=choices,
-                    image=_to_rgb(row.get("image")),
-                    image_path=str(row["Figure_path"]) if row.get("Figure_path") else None,
+                    image=img,
+                    image_path=img_path,
                     metadata={"source_idx": idx},
                 )
             )
@@ -708,21 +829,29 @@ def build_grpo_dataset(
     examples: Sequence[MedicalExample],
     include_confidence: bool = True,
 ) -> Any:
-    """Build a PyArrow-safe HF Dataset for GRPOTrainer with embed_pil=False prompts."""
+    """Build a PyArrow-safe HF Dataset for GRPOTrainer with embed_pil=False prompts.
+
+    For text-only pools (no example carries an image), omits the ``image`` column
+    so VLM GRPOTrainer multimodal checks are not tripped by an all-None Image column.
+    """
     from datasets import Dataset, Image as HFImage
 
     rows = [
         build_grpo_record(ex, include_confidence=include_confidence, embed_pil=False)
         for ex in examples
     ]
+    has_any_image = any(r["image"] is not None for r in rows)
     columns: dict[str, list[Any]] = {
         "id": [r["id"] for r in rows],
         "dataset": [r["dataset"] for r in rows],
         "prompt": [r["prompt"] for r in rows],
-        "image": [r["image"] for r in rows],
         "answer": [r["answer"] for r in rows],
         "answer_type": [r["answer_type"] for r in rows],
         "valid_choices": [r["valid_choices"] for r in rows],
     }
+    if has_any_image:
+        columns["image"] = [r["image"] for r in rows]
     ds = Dataset.from_dict(columns)
-    return ds.cast_column("image", HFImage())
+    if has_any_image:
+        ds = ds.cast_column("image", HFImage())
+    return ds

@@ -4,27 +4,27 @@ A reproducible research codebase for studying post-training paradigms on compact
 
 ## Method
 
-### 1. Brier-Calibrated GRPO (Proper-Scoring-Rule RLVR)
+### 1. $\lambda$-RLCR: Brier-Calibrated GRPO (Proper-Scoring-Rule RLVR)
 Standard Reinforcement Learning with Verifiable Rewards (RLVR) optimizes binary accuracy ($r \in \{0, 1\}$), which can improve task accuracy while inducing severe overconfidence on incorrect predictions—a critical failure mode in clinical decision support.
 
-We elicit structured responses containing concise reasoning, a verifiable answer, and a verbalized probability of correctness:
+Building on **RLCR** (Damani et al., ICLR 2026), we elicit structured responses containing concise reasoning, a verifiable answer, and a verbalized probability of correctness:
 ```xml
 <think>...</think>
 <answer>...</answer>
 <confidence>0.XX</confidence>
 ```
-Let $y \in \{0, 1\}$ denote exact-match correctness and $p \in [0, 1]$ denote the model's reported confidence. We optimize the following composite reward:
+Let $y \in \{0, 1\}$ denote exact-match correctness and $p \in [0, 1]$ denote the model's reported confidence. We generalize RLCR's $y - (p - y)^2$ with a weighting parameter $\lambda \in (0, 1)$:
 $$R_{\text{cal}}(y, p) = y + \lambda \bigl(1 - (p - y)^2\bigr), \quad \lambda \in (0, 1) \text{ (default } \lambda = 0.5\text{)}$$
 
 This formulation satisfies two key theoretical properties:
-- **Anti-hack dominance:** For any $\lambda \in (0, 1)$, the lowest possible reward for a correct answer ($R_{\text{cal}}(1, 0) = 1.0$) strictly exceeds the highest possible reward for an incorrect answer ($R_{\text{cal}}(0, 0) = \lambda$), preventing degenerate policies that intentionally answer incorrectly with $p = 0$.
+- **Strict anti-hack dominance:** Whereas $\lambda = 1$ has a boundary tie $R(1, 0) = R(0, 0)$, any $\lambda \in (0, 1)$ ensures the lowest possible reward for a correct answer ($R_{\text{cal}}(1, 0) = 1.0$) strictly exceeds the highest possible reward for an incorrect answer ($R_{\text{cal}}(0, 0) = \lambda$), preventing degenerate policies that intentionally answer incorrectly with $p = 0$.
 - **Strict properness in $p$:** For any fixed policy accuracy $q = P(y = 1 \mid x)$, the expected reward $\mathbb{E}[R_{\text{cal}}(y, p)]$ is strictly maximized at $p^* = q$, incentivizing honest uncertainty estimation alongside accuracy.
 
-### 2. Capability-Frontier Prompt Filtering
-In Group Relative Policy Optimization (GRPO), prompts whose $G$ sampled rollouts are all correct ($\text{pass@}G = 1$) or all incorrect ($\text{pass@}G = 0$) yield zero group advantage. `med-vernier-frontier` implements a `pass@k` active curriculum that retains only intermediate-difficulty prompts ($0 < \text{pass@}k < 1$), improving sample and compute efficiency.
+### 2. Stratified Capability-Frontier Curriculum
+As an offline, single-GPU static analogue of **DAPO Dynamic Sampling** (Yu et al., 2025), `med-vernier-frontier` filters training prompts to intermediate-difficulty items ($0 < \text{pass@}k < 1$) while retaining a configurable stratified anchor fraction of all-easy and all-hard items (`--stratified-anchor-fraction 0.15`) so proper-scoring-rule RLVR still calibrates the probability tails ($p \to 0$ and $p \to 1$).
 
-### 3. Clinical Perturbation Stress Testing
-To evaluate whether calibrated post-training adapts uncertainty under degraded inputs, the evaluation harness supports deterministic, per-example seeded perturbations (`--perturb degraded-image` via bicubic downsampling + Gaussian blur, and `--perturb noisy-text` via character noise + truncation) across severities $s \in [0, 1]$.
+### 3. Clinical Perturbation & Visual-Reliance Stress Testing
+To test whether calibrated RLVR mitigates progressive-degradation "behavioral mirage" (Hao et al., 2026) and blank-image shortcuts (Zafar et al., 2026), the evaluation harness supports deterministic, per-example seeded perturbations (`degraded-image`, `sensor-noise`, `contrast-shift`, `blank-image`, and `noisy-text`) across severities $s \in [0, 1]$.
 
 ---
 
@@ -47,8 +47,18 @@ All evaluations run locally via batched GPU inference with deterministic parsing
 - **In-Domain Multimodal:** `vqa_rad_test` (`flaviagiammarino/vqa-rad`), `path_vqa_test` (`flaviagiammarino/path-vqa`)
 - **Out-of-Distribution Multimodal:** `medxpertqa_mm_test` (`TsinghuaC3I/MedXpertQA`, `MM` config)
 - **Out-of-Distribution Text (Transfer / Forgetting):** `medqa_test` (`GBaker/MedQA-USMLE-4-options`), `pubmedqa_test` (`qiaojin/PubMedQA`, `pqa_labeled`)
-- **Contamination Control:** Training splits are filtered against all evaluation sets using normalized exact-match and 13-gram word-shingle overlap (`src/med_vernier/contamination.py`), with counts saved to `contamination_report.json`.
-- **Metrics:** Exact accuracy with 95% seeded bootstrap CIs, exact two-sided McNemar test vs. baseline, parse and format compliance rates, 10-bin Expected Calibration Error (ECE), Brier score, confidence AUROC, and selective accuracy at 80% coverage.
+- **Contamination Control:** Training splits are filtered against all evaluation sets using perceptual image hashing (`dHash`, Hamming $\le 4$) for multimodal scans plus normalized exact-match and 13-gram word-shingle overlap for text (`src/med_vernier/contamination.py`), with counts saved to `contamination_report.json`.
+- **Metrics:** Exact accuracy with 95% seeded bootstrap CIs, Holm-Bonferroni-adjusted exact McNemar and paired bootstrap tests vs. baseline, parse/confidence compliance rates, chance-imputed **AdaECE**, **Brier score**, **Brier Skill Score**, **AUROC**, **AURC / E-AURC**, and post-hoc **Temperature / Platt scaling** baselines.
+
+---
+
+## Related Work & Positioning
+
+MedVernier builds on and directly tests open questions from recent calibration and medical RLVR literature:
+
+- **Proper-Scoring-Rule RLVR:** Generalizes **RLCR** (Damani et al., ICLR 2026) from text LLMs to multimodal clinical VQA via $\lambda \in (0,1)$ strict dominance weighting, alongside log-score ablations (**Rewarding Doubt**, Stangel et al., 2025; **LoVeC**, Zhang et al., ACL 2026; **ConRad**, MICCAI 2026, which studies CXR report generation).
+- **GRPO Calibration Pathologies:** Directly tests the overconfidence and gradient-conflict critiques raised by **Bereket & Leskovec** (2025; via `--scale-rewards false`), **DCPO** (Ma et al., ICML 2026), and **DualRead** (Xie et al., 2026) under black-box vLLM serving without white-box hidden-state probes.
+- **Medical VLM RLVR & Safety Audits:** Extends binary-reward medical VLM GRPO (**MedVLM-R1**, Pan et al., MICCAI 2025; **Med-R1**, Lai et al., 2025) by evaluating whether proper-scoring-rule RLVR mitigates blank-image shortcuts (**Beyond Accuracy**, Zafar et al., 2026) and progressive scan-degradation overconfidence (**Beyond the Evidence Boundary**, Hao et al., NeurIPS 2026 WMHS) across ID VQA, OOD multimodal, and OOD text transfer.
 
 ---
 

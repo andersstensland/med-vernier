@@ -248,6 +248,56 @@ def _load_model_and_processor(
         return model, processor
 
 
+_VISION_MODULE_HINTS = ("visual", "vision_tower", "merger", "multi_modal_projector")
+
+
+def _inspect_adapter_config(adapter_path: str | Path) -> dict[str, Any]:
+    cfg_path = Path(adapter_path) / "adapter_config.json"
+    if cfg_path.exists():
+        return read_json(cfg_path)
+    return {}
+
+
+def _adapter_targets_vision_layers(adapter_cfg: dict[str, Any]) -> bool:
+    targets = adapter_cfg.get("target_modules") or []
+    if isinstance(targets, str):
+        targets = [targets]
+    for mod in targets:
+        lowered = str(mod).lower()
+        if any(hint in lowered for hint in _VISION_MODULE_HINTS):
+            return True
+    return False
+
+
+def _build_vllm_kwargs(
+    model_id: str,
+    adapter_path: Optional[str] = None,
+    max_seq_length: int = 2048,
+    max_pixels: Optional[int] = DEFAULT_MAX_PIXELS,
+    max_images_per_prompt: int = 8,
+) -> dict[str, Any]:
+    """Construct validated vLLM LLM(...) kwargs for multimodal VLM evaluation."""
+    llm_kwargs: dict[str, Any] = {
+        "model": model_id,
+        "max_model_len": max_seq_length,
+        "trust_remote_code": True,
+        "limit_mm_per_prompt": {"image": max_images_per_prompt},
+    }
+    if max_pixels is not None:
+        llm_kwargs["mm_processor_kwargs"] = {"max_pixels": int(max_pixels)}
+
+    if adapter_path:
+        adapter_cfg = _inspect_adapter_config(adapter_path)
+        if _adapter_targets_vision_layers(adapter_cfg):
+            raise ValueError(
+                f"Adapter at {adapter_path} targets vision-encoder modules which vLLM "
+                "LoRA serving does not support. Use --backend hf or merge the adapter first."
+            )
+        llm_kwargs["enable_lora"] = True
+        llm_kwargs["max_lora_rank"] = int(adapter_cfg.get("r", 32))
+    return llm_kwargs
+
+
 def _load_vllm_engine(
     model_id: str,
     adapter_path: Optional[str] = None,
@@ -261,15 +311,15 @@ def _load_vllm_engine(
     processor = _load_processor_with_fallback(
         model_id=model_id, adapter_path=adapter_path, max_pixels=max_pixels
     )
-    llm_kwargs: dict[str, Any] = {
-        "model": model_id,
-        "max_model_len": max_seq_length,
-        "trust_remote_code": True,
-    }
-    lora_request = None
-    if adapter_path:
-        llm_kwargs["enable_lora"] = True
-        lora_request = LoRARequest("eval_adapter", 1, str(adapter_path))
+    llm_kwargs = _build_vllm_kwargs(
+        model_id=model_id,
+        adapter_path=adapter_path,
+        max_seq_length=max_seq_length,
+        max_pixels=max_pixels,
+    )
+    lora_request = (
+        LoRARequest("eval_adapter", 1, str(adapter_path)) if adapter_path else None
+    )
     llm = LLM(**llm_kwargs)
     return llm, processor, lora_request
 
@@ -307,6 +357,16 @@ def _extract_answer_logprobs(
             break
 
     if answer_pos is None or answer_pos >= len(scores):
+        return None
+
+    # Skip leading pure-whitespace tokens (e.g. "<answer>\nA" or "<answer> A")
+    while answer_pos < len(ids) and answer_pos < len(scores):
+        piece = tok.decode([ids[answer_pos]], skip_special_tokens=False)
+        if piece.strip():
+            break
+        answer_pos += 1
+
+    if answer_pos >= len(scores):
         return None
 
     candidates = (
@@ -470,6 +530,10 @@ def evaluate_examples(
     stream_path: Optional[Path] = None,
 ) -> list[PredictionRecord]:
     """Run batched inference and deterministic grading over a list of examples."""
+    if backend == "vllm" and capture_logprobs:
+        raise ValueError(
+            "--logprobs is not supported with --backend vllm; pass --backend hf to capture answer-token logprobs."
+        )
     perturbed = [
         apply_perturbation(ex, perturbation=perturbation, severity=severity, seed=seed)
         for ex in examples

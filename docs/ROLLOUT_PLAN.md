@@ -36,12 +36,12 @@ Planning rates: **L4 = 3.0 CU/hr**, **A100 = 14.0 CU/hr**. At midpoint rates (2.
 | **Phase 2b: Frontier `pass@8` Mining** | 8× sampled rollouts (`--num-samples 8 --temperature 0.7`) on train pool (~4k prompts) → `frontier_train_ids_k8.json` (stratified 15% anchors) | L4 | 3.0 | 3.0 | **9** |
 | **Phase 3a: Single-Seed GRPO Pilots** | 4 arms (Binary, Brier, Stratified Frontier-Brier, RFT→Brier), seed 42, `G=8`, 400 steps (~2.0 hr each) | A100 | 8.0 | 14.0 | **112** |
 | **Phase 3b: Pilot Evals** | Full 5-bench + stress evals for all 4 Phase 3a arms (run on L4, separate from A100 train session) | L4 | 8.0 | 3.0 | **24** |
-| **Phase 3c: Hyperparam & Anti-Hack Ablations** | 4× 200-step `G=4` ablations (`configs/grpo_bare_brier.yaml`, `brier_weight ∈ {0.25, 0.75}`, `kl_beta ∈ {0.01, 0.1}`, `log_score`) + evals | L4 | 16.0 | 3.0 | **48** |
+| **Phase 3c: Hyperparam & Anti-Hack Ablations** | 4× 200-step `G=4` ablations (`configs/grpo_bare_brier.yaml`, `brier_weight ∈ {0.25, 0.75}`, `--scale-rewards false` unnormalized GRPO per Bereket & Leskovec 2025, `log_score`) + evals | L4 | 16.0 | 3.0 | **48** |
 | **Phase 4a: Multi-Seed SFT (2 extra seeds)** | Arm 1 SFT/RFT seeds `137, 2025` (2.5 hr each) | L4 | 5.0 | 3.0 | **15** |
 | **Phase 4b: Multi-Seed Hero GRPO (2 extra seeds)** | Top 3 GRPO arms × 2 extra seeds (`137, 2025`), `G=8`, 600 steps (3.0 hr each = 6 runs) | A100 | 18.0 | 14.0 | **252** |
 | **Phase 4c: Multi-Seed Evals** | Full 5-bench + stress evals for all 8 extra-seed checkpoints | L4 | 16.0 | 3.0 | **48** |
 | **Phase 5a: 8B Scale-Up Validation** | `Qwen3-VL-8B-Instruct` 1-seed: SFT (1.5 hr) + Brier-GRPO (4.5 hr) + Binary-GRPO (4.0 hr) | A100 | 10.0 | 14.0 | **140** |
-| **Phase 5b: Deep Calibration & Robustness Suite** | 8B evals + full perturbation sweeps (`s ∈ {0.25, 0.5, 0.75, 1.0}`, image + sensor-noise + contrast-shift + blank-image + noisy-text) + checkpoint trajectories (steps 100/200/400/600) + post-hoc temperature/Platt scaling | L4 | 30.0 | 3.0 | **90** |
+| **Phase 5b: Deep Calibration & Robustness Suite** | 8B evals + full perturbation sweeps (`s ∈ {0.25, 0.5, 0.75, 1.0}`, image + sensor-noise + contrast-shift + blank-image $\Delta p_{\text{blank}}$ & Visual Reliance Score + noisy-text) + checkpoint trajectories (steps 100/200/400/600) + post-hoc temperature/Platt scaling | L4 | 30.0 | 3.0 | **90** |
 | **Active Subtotal** | **97.0 L4 hrs (291 CU) + 36.0 A100 hrs (504 CU)** | — | **133.0** | — | **795** |
 | **Contingency Buffer (20.5%)** | Colab disconnects, OOM retries, extra seed/ablation, A100 rate spikes up to 15 CU/hr | Mixed | — | — | **205** |
 | **GRAND TOTAL** | | | | | **1,000** |
@@ -60,7 +60,7 @@ Never advance to the next compute tier until every criterion in the active gate 
 - **If G0 fails:** Fix the pipeline bug and re-run Phase 0 before spending any Phase 1 CU.
 
 ### Gate G1 — After Phase 1 Arm 0 Baseline (36 CU spent; protects 964 CU)
-1. **Headroom & sanity:** `vqa_rad_test` and `path_vqa_test` accuracy in `(55%, 92%)`; `medqa_test > 35%`; `medxpertqa_mm_test > 15%`; `parse_rate >= 95%` on every benchmark.
+1. **Headroom & sanity:** `vqa_rad_test` and `path_vqa_test` accuracy in `(55%, 92%)`; `medqa_test > 35%`; `medxpertqa_mm_test >= 11%` *(above 10% random; published zero-shot `Qwen3-VL-4B` is ~13.4–13.5%)*; `parse_rate >= 95%` on every benchmark.
 2. **Calibration & perturbation signal:** Confidence std `> 0.05` (non-degenerate) or `AdaECE > 0.05` (clear miscalibration headroom); `degraded-image@0.5` drops Arm 0 accuracy by `>= 3 pp` without collapsing to random.
 3. **Contamination audit:** `contamination_report.json` verified across all 5 test benchmarks (including `medxpertqa_mm_test`) with perceptual image dHash + text dedup and overlap `< 10%` of train pool.
 4. **Immutable lock:** `baseline.json` and `baseline_predictions.jsonl` archived to both Google Drive and private HF Hub before any training begins.

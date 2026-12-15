@@ -126,9 +126,15 @@ def main(argv: list[str] | None = None) -> None:
         use_gradient_checkpointing="unsloth",
     )
 
+    max_pixels = cfg.get("max_pixels")
+    if max_pixels is not None:
+        img_proc = getattr(tokenizer, "image_processor", None)
+        if img_proc is not None and hasattr(img_proc, "max_pixels"):
+            img_proc.max_pixels = int(max_pixels)
+
     model = FastVisionModel.get_peft_model(
         model,
-        finetune_vision_layers=bool(cfg.get("finetune_vision_layers", True)),
+        finetune_vision_layers=bool(cfg.get("finetune_vision_layers", False)),
         finetune_language_layers=True,
         finetune_attention_modules=True,
         finetune_mlp_modules=True,
@@ -155,6 +161,12 @@ def main(argv: list[str] | None = None) -> None:
         sft_rows = [
             build_sft_record(ex, include_confidence=include_conf) for ex in train_examples
         ]
+
+    if not sft_rows:
+        raise ValueError(
+            "SFT training dataset is empty (0 rows after contamination/RFT filtering). "
+            "Check --rft-rollouts or train_datasets configuration."
+        )
 
     FastVisionModel.for_training(model)
     use_bf16 = bool(torch.cuda.is_bf16_supported())

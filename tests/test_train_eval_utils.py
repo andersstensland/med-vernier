@@ -296,3 +296,137 @@ def test_resolve_report_to_and_scale_rewards(monkeypatch: pytest.MonkeyPatch) ->
     assert _parse_scale_rewards("false") is False
     assert _parse_scale_rewards("true") is True
     assert _parse_scale_rewards("group") == "group"
+
+
+def test_build_vllm_kwargs_multi_image_max_pixels_and_vision_guard(tmp_path: Path) -> None:
+    from med_vernier.eval import _build_vllm_kwargs
+    from med_vernier.schema import write_json
+
+    kwargs = _build_vllm_kwargs(
+        model_id="Qwen/Qwen3-VL-4B-Instruct",
+        adapter_path=None,
+        max_seq_length=2048,
+        max_pixels=589824,
+    )
+    assert kwargs["limit_mm_per_prompt"] == {"image": 8}
+    assert kwargs["mm_processor_kwargs"] == {"max_pixels": 589824}
+    assert "enable_lora" not in kwargs
+
+    # Language-only LoRA adapter is allowed
+    lang_adapter = tmp_path / "lang_adapter"
+    lang_adapter.mkdir()
+    write_json(
+        lang_adapter / "adapter_config.json",
+        {"r": 16, "target_modules": ["q_proj", "v_proj", "gate_proj"]},
+    )
+    kwargs_lora = _build_vllm_kwargs(
+        model_id="Qwen/Qwen3-VL-4B-Instruct",
+        adapter_path=str(lang_adapter),
+        max_pixels=589824,
+    )
+    assert kwargs_lora["enable_lora"] is True
+    assert kwargs_lora["max_lora_rank"] == 16
+
+    # Vision-layer LoRA adapter must be rejected for vLLM
+    vis_adapter = tmp_path / "vis_adapter"
+    vis_adapter.mkdir()
+    write_json(
+        vis_adapter / "adapter_config.json",
+        {"r": 16, "target_modules": ["q_proj", "visual.blocks.0.attn.qkv"]},
+    )
+    with pytest.raises(ValueError, match="vision-encoder"):
+        _build_vllm_kwargs(
+            model_id="Qwen/Qwen3-VL-4B-Instruct",
+            adapter_path=str(vis_adapter),
+        )
+
+
+def test_vllm_logprobs_guard_raises_value_error() -> None:
+    ex = MedicalExample(
+        id="ex1",
+        dataset="vqa_rad_test",
+        modality="text",
+        question="Is this normal?",
+        answer="yes",
+        answer_type="yesno",
+    )
+    with pytest.raises(ValueError, match="--logprobs is not supported with --backend vllm"):
+        evaluate_examples(
+            model=None,
+            processor=None,
+            examples=[ex],
+            backend="vllm",
+            capture_logprobs=True,
+        )
+
+
+def test_validate_init_adapter_for_grpo_rejects_vision_lora(tmp_path: Path) -> None:
+    from med_vernier.schema import write_json
+    from med_vernier.train_grpo import validate_init_adapter_for_grpo
+
+    vis_dir = tmp_path / "sft_vis"
+    vis_dir.mkdir()
+    write_json(
+        vis_dir / "adapter_config.json",
+        {"r": 16, "target_modules": ["q_proj", "vision_tower.proj"]},
+    )
+    with pytest.raises(ValueError, match="vision-encoder"):
+        validate_init_adapter_for_grpo(vis_dir, fast_inference=True)
+    # Allowed when fast_inference=False
+    validate_init_adapter_for_grpo(vis_dir, fast_inference=False)
+
+
+def test_resolve_image_in_dir_and_omnimedvqa_loader(tmp_path: Path) -> None:
+    from PIL import Image
+    from med_vernier.data import _load_omnimedvqa_rows_from_dir, _resolve_image_in_dir
+    from med_vernier.schema import write_json
+
+    imgs_dir = tmp_path / "imgs" / "xmlab1"
+    imgs_dir.mkdir(parents=True)
+    Image.new("RGB", (16, 16), color=(10, 20, 30)).save(imgs_dir / "source.jpg")
+
+    img, resolved = _resolve_image_in_dir("xmlab1/source.jpg", tmp_path)
+    assert img is not None and img.size == (16, 16)
+    assert resolved and resolved.endswith("source.jpg")
+
+    qa_dir = tmp_path / "QA_information" / "Open-access"
+    qa_dir.mkdir(parents=True)
+    write_json(
+        qa_dir / "sample.json",
+        {"question_id": "q1", "question": "What modality?", "gt_answer": "CT", "option_A": "CT", "option_B": "MRI"},
+    )
+    rows = _load_omnimedvqa_rows_from_dir(tmp_path)
+    assert len(rows) == 1 and rows[0]["question_id"] == "q1"
+
+
+def test_table_paired_pvalues_filters_sample_idx_zero(tmp_path: Path) -> None:
+    from med_vernier.schema import PredictionRecord, write_jsonl
+    from med_vernier.table import _paired_pvalues
+
+    base_p = tmp_path / "base_predictions.jsonl"
+    arm_p = tmp_path / "arm_predictions.jsonl"
+    # sample_idx=0: all identical (p = 1.0); sample_idx=1: discordant (must be ignored!)
+    write_jsonl(
+        base_p,
+        [
+            PredictionRecord(f"id_{i}", "vqa_rad_test", "yes", "yes", 0.8, "", True, True, sample_idx=0).to_dict()
+            for i in range(10)
+        ]
+        + [
+            PredictionRecord(f"id_{i}", "vqa_rad_test", "yes", "no", 0.8, "", False, True, sample_idx=1).to_dict()
+            for i in range(10)
+        ],
+    )
+    write_jsonl(
+        arm_p,
+        [
+            PredictionRecord(f"id_{i}", "vqa_rad_test", "yes", "yes", 0.8, "", True, True, sample_idx=0).to_dict()
+            for i in range(10)
+        ]
+        + [
+            PredictionRecord(f"id_{i}", "vqa_rad_test", "yes", "yes", 0.8, "", True, True, sample_idx=1).to_dict()
+            for i in range(10)
+        ],
+    )
+    pvals = _paired_pvalues(base_p, arm_p)
+    assert pvals["vqa_rad_test"] == 1.0

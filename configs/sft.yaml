@@ -5,7 +5,9 @@ seed: 42
 load_in_4bit: true
 max_seq_length: 2048
 max_pixels: 589824
-finetune_vision_layers: true
+# Keep false for vLLM LoRA eval and SFT->GRPO fast_inference compatibility
+# (if set true, evaluate with --backend hf or merge adapter before GRPO)
+finetune_vision_layers: false
 lora_r: 16
 lora_alpha: 16
 lora_dropout: 0.0

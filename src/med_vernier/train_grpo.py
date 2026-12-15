@@ -76,6 +76,29 @@ def _save_resolved_config(
     return out_path
 
 
+def validate_init_adapter_for_grpo(
+    init_adapter: Optional[str | Path],
+    fast_inference: bool,
+) -> None:
+    """Reject vision-LoRA init adapters under vLLM colocate fast_inference=True."""
+    if not init_adapter or not fast_inference:
+        return
+    cfg_path = Path(init_adapter) / "adapter_config.json"
+    if not cfg_path.exists():
+        return
+    adapter_cfg = read_json(cfg_path)
+    targets = adapter_cfg.get("target_modules") or []
+    if isinstance(targets, str):
+        targets = [targets]
+    vision_hints = ("visual", "vision_tower", "merger", "multi_modal_projector")
+    if any(any(h in str(m).lower() for h in vision_hints) for m in targets):
+        raise ValueError(
+            f"Init adapter {init_adapter} targets vision-encoder layers, which are "
+            "incompatible with fast_inference=True (vLLM colocate). Train SFT with "
+            "finetune_vision_layers=False or disable fast_inference."
+        )
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Run Binary or Brier-Calibrated GRPO on multimodal medical VQA."
@@ -171,6 +194,12 @@ def main(argv: list[str] | None = None) -> None:
         train_examples = [ex for ex in train_examples if ex.id in frontier_set]
         print(f"Frontier filter applied: {len(train_examples)}/{before} prompts kept")
 
+    if not train_examples:
+        raise ValueError(
+            "GRPO training dataset is empty (0 prompts after contamination/frontier filtering). "
+            "Check --frontier-ids or train_datasets configuration."
+        )
+
     # 3. Lazy-import Unsloth + datasets + TRL GRPO stack (Unsloth MUST be first)
     from unsloth import FastVisionModel
     import torch
@@ -180,8 +209,28 @@ def main(argv: list[str] | None = None) -> None:
 
     fast_inference = bool(cfg.get("fast_inference", True))
     load_in_4bit = bool(cfg.get("load_in_4bit", True))
+    validate_init_adapter_for_grpo(init_adapter, fast_inference=fast_inference)
+
+    model_source = cfg["model_id"]
+    if init_adapter and fast_inference:
+        # Merge SFT LoRA weights into a local merged checkpoint so Unsloth's vLLM
+        # colocate engine + fresh GRPO LoRA hooks initialize cleanly.
+        merged_dir = Path(output_dir) / "_merged_init_model"
+        if not merged_dir.exists():
+            print(f"Merging init adapter {init_adapter} -> {merged_dir} for vLLM GRPO...")
+            base_m, base_p = FastVisionModel.from_pretrained(
+                model_name=str(init_adapter),
+                max_seq_length=int(cfg.get("max_seq_length", 2048)),
+                load_in_4bit=False,
+            )
+            merged_dir.mkdir(parents=True, exist_ok=True)
+            base_m.save_pretrained_merged(str(merged_dir), base_p, save_method="merged_16bit")
+            del base_m
+            torch.cuda.empty_cache()
+        model_source = str(merged_dir)
+
     model, processor = FastVisionModel.from_pretrained(
-        model_name=cfg["model_id"],
+        model_name=model_source,
         max_seq_length=int(cfg.get("max_seq_length", 2048)),
         load_in_4bit=load_in_4bit,
         fast_inference=fast_inference,
@@ -189,7 +238,13 @@ def main(argv: list[str] | None = None) -> None:
         use_gradient_checkpointing="unsloth",
     )
 
-    if init_adapter:
+    max_pixels = cfg.get("max_pixels")
+    if max_pixels is not None:
+        img_proc = getattr(processor, "image_processor", None)
+        if img_proc is not None and hasattr(img_proc, "max_pixels"):
+            img_proc.max_pixels = int(max_pixels)
+
+    if init_adapter and not fast_inference:
         from peft import PeftModel
 
         model = PeftModel.from_pretrained(model, init_adapter, is_trainable=True)

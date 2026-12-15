@@ -45,10 +45,14 @@ def _paired_pvalues(
 
     base_by_ds: dict[str, dict[str, bool]] = {}
     for r in base_rows:
+        if r.sample_idx != 0:
+            continue
         base_by_ds.setdefault(r.dataset, {})[r.id] = r.correct
 
     arm_by_ds: dict[str, dict[str, bool]] = {}
     for r in arm_rows:
+        if r.sample_idx != 0:
+            continue
         arm_by_ds.setdefault(r.dataset, {})[r.id] = r.correct
 
     pvals: dict[str, float] = {}
