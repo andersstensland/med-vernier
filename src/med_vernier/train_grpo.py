@@ -179,8 +179,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--init-adapter", default=None)
     parser.add_argument("--resume-from-checkpoint", default=None)
     parser.add_argument("--max-steps", type=int, default=None)
+    parser.add_argument("--num-generations", type=int, default=None)
+    parser.add_argument("--generation-batch-size", type=int, default=None)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=None)
     parser.add_argument("--scale-rewards", default=None)
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--data-seed", type=int, default=None)
     parser.add_argument("--report-to", default=None)
     args = parser.parse_args(argv)
 
@@ -201,11 +205,29 @@ def main(argv: list[str] | None = None) -> None:
     load_in_4bit = bool(cfg.get("load_in_4bit", True))
     validate_init_adapter_for_grpo(init_adapter, fast_inference=fast_inference)
     seed = args.seed if args.seed is not None else int(cfg.get("seed", 42))
+    data_seed = args.data_seed if args.data_seed is not None else int(cfg.get("data_seed", 42))
     report_to = resolve_report_to(args.report_to, cfg)
     max_steps = args.max_steps if args.max_steps is not None else int(cfg.get("max_steps", 400))
     save_total_limit = int(cfg.get("save_total_limit", 2))
-    num_generations = int(cfg.get("num_generations", 4))
-    generation_batch_size = int(cfg.get("generation_batch_size", num_generations))
+    num_generations = (
+        args.num_generations
+        if args.num_generations is not None
+        else int(cfg.get("num_generations", 4))
+    )
+    generation_batch_size = (
+        args.generation_batch_size
+        if args.generation_batch_size is not None
+        else (
+            num_generations
+            if args.num_generations is not None
+            else int(cfg.get("generation_batch_size", num_generations))
+        )
+    )
+    gpu_memory_utilization = (
+        args.gpu_memory_utilization
+        if args.gpu_memory_utilization is not None
+        else float(cfg.get("gpu_memory_utilization", 0.45))
+    )
     include_confidence = bool(cfg.get("include_confidence", True))
     scale_rewards = _parse_scale_rewards(
         args.scale_rewards if args.scale_rewards is not None else cfg.get("scale_rewards")
@@ -221,31 +243,33 @@ def main(argv: list[str] | None = None) -> None:
             "sync_dir": str(sync_dir) if sync_dir is not None else None,
             "init_adapter": str(init_adapter) if init_adapter is not None else None,
             "seed": seed,
+            "data_seed": data_seed,
             "report_to": report_to,
             "max_steps": max_steps,
             "num_generations": num_generations,
             "generation_batch_size": generation_batch_size,
+            "gpu_memory_utilization": gpu_memory_utilization,
             "include_confidence": include_confidence,
             "scale_rewards": scale_rewards,
         }
     )
     _save_resolved_config(resolved_cfg, output_dir, sync_dir=sync_dir)
 
-    # 1. Load train pool + enforce zero contamination against eval sets
+    # 1. Load train pool with fixed data_seed so multi-seed runs share identical prompt/frontier sets
     train_examples = []
     for ds_spec in cfg["train_datasets"]:
         train_examples.extend(
             load_benchmark(
                 ds_spec["name"],
                 limit=ds_spec.get("limit"),
-                seed=seed,
+                seed=data_seed,
                 closed_only=bool(ds_spec.get("closed_only", True)),
             )
         )
 
     eval_examples = []
     for eval_name in cfg.get("contamination_check_datasets", []):
-        eval_examples.extend(load_benchmark(eval_name, seed=seed))
+        eval_examples.extend(load_benchmark(eval_name, seed=data_seed))
 
     if eval_examples:
         train_examples, contam_report = filter_contaminated(
@@ -303,7 +327,7 @@ def main(argv: list[str] | None = None) -> None:
         max_seq_length=int(cfg.get("max_seq_length", 2048)),
         load_in_4bit=load_in_4bit,
         fast_inference=fast_inference,
-        gpu_memory_utilization=float(cfg.get("gpu_memory_utilization", 0.55)),
+        gpu_memory_utilization=gpu_memory_utilization,
         use_gradient_checkpointing="unsloth",
     )
 

@@ -77,6 +77,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--resume-from-checkpoint", default=None)
     parser.add_argument("--max-steps", type=int, default=None)
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--data-seed", type=int, default=None)
     parser.add_argument("--report-to", default=None)
     args = parser.parse_args(argv)
 
@@ -85,6 +86,7 @@ def main(argv: list[str] | None = None) -> None:
     sync_dir = args.sync_dir or cfg.get("sync_dir")
     rft_rollouts = args.rft_rollouts or cfg.get("rft_rollouts")
     seed = args.seed if args.seed is not None else int(cfg.get("seed", 42))
+    data_seed = args.data_seed if args.data_seed is not None else int(cfg.get("data_seed", 42))
     report_to = resolve_report_to(args.report_to, cfg)
     max_steps = args.max_steps if args.max_steps is not None else int(cfg.get("max_steps", -1))
     save_total_limit = int(cfg.get("save_total_limit", 2))
@@ -97,6 +99,7 @@ def main(argv: list[str] | None = None) -> None:
             "sync_dir": str(sync_dir) if sync_dir is not None else None,
             "rft_rollouts": str(rft_rollouts) if rft_rollouts is not None else None,
             "seed": seed,
+            "data_seed": data_seed,
             "report_to": report_to,
             "max_steps": max_steps,
             "max_seq_length": max_seq_length,
@@ -104,21 +107,21 @@ def main(argv: list[str] | None = None) -> None:
     )
     _save_resolved_config(resolved_cfg, output_dir, sync_dir=sync_dir)
 
-    # 1. Load train + eval pools and enforce zero contamination
+    # 1. Load train + eval pools with fixed data_seed so multi-seed runs share identical prompts
     train_examples = []
     for ds_spec in cfg["train_datasets"]:
         train_examples.extend(
             load_benchmark(
                 ds_spec["name"],
                 limit=ds_spec.get("limit"),
-                seed=seed,
+                seed=data_seed,
                 closed_only=bool(ds_spec.get("closed_only", True)),
             )
         )
 
     eval_examples = []
     for eval_name in cfg.get("contamination_check_datasets", []):
-        eval_examples.extend(load_benchmark(eval_name, seed=seed))
+        eval_examples.extend(load_benchmark(eval_name, seed=data_seed))
 
     if eval_examples:
         train_examples, contam_report = filter_contaminated(

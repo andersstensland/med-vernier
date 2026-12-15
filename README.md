@@ -7,9 +7,9 @@ A reproducible research codebase for studying post-training paradigms on compact
 ### 1. $\lambda$-RLCR: Brier-Calibrated GRPO (Proper-Scoring-Rule RLVR)
 Standard Reinforcement Learning with Verifiable Rewards (RLVR) optimizes binary accuracy ($r \in \{0, 1\}$), which can improve task accuracy while inducing severe overconfidence on incorrect predictions—a critical failure mode in clinical decision support.
 
-Building on **RLCR** (Damani et al., ICLR 2026), we elicit structured responses containing concise reasoning, a verifiable answer, and a verbalized probability of correctness:
+Building on **RLCR** (Damani et al., ICLR 2026), we elicit structured responses containing concise reasoning, a verifiable answer, and a verbalized probability of correctness (using non-reserved `<reasoning>` delimiters because `Qwen3-VL-Instruct` suppresses Qwen3's reserved `<think>`/`</think>` tokens `151667`/`151668`):
 ```xml
-<think>...</think>
+<reasoning>...</reasoning>
 <answer>...</answer>
 <confidence>0.XX</confidence>
 ```

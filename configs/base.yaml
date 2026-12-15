@@ -10,7 +10,7 @@ eval_datasets:
   - medqa_test
   - pubmedqa_test
   - medxpertqa_mm_test
-batch_size: 8
+batch_size: 64
 max_new_tokens: 384
 temperature: 0.0
 include_confidence: true

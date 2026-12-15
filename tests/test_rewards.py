@@ -15,8 +15,8 @@ from med_vernier.rewards import (
 
 def _fmt(ans: str, conf: float | None = None) -> str:
     if conf is None:
-        return f"<think>clinical reasoning</think>\n<answer>{ans}</answer>"
-    return f"<think>clinical reasoning</think>\n<answer>{ans}</answer>\n<confidence>{conf:.2f}</confidence>"
+        return f"<reasoning>clinical reasoning</reasoning>\n<answer>{ans}</answer>"
+    return f"<reasoning>clinical reasoning</reasoning>\n<answer>{ans}</answer>\n<confidence>{conf:.2f}</confidence>"
 
 
 def test_binary_and_format_rewards_string_and_conversational() -> None:

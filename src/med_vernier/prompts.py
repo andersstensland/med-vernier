@@ -9,26 +9,28 @@ from .schema import AnswerType, MedicalExample, ParsedResponse
 
 SYSTEM_PROMPT_WITH_CONF = (
     "You are a careful medical reasoning assistant for research benchmarking. "
-    "Analyze the clinical information and any attached medical image concisely inside "
-    "<think>...</think> tags. Then output your final answer inside <answer>...</answer> "
+    "Analyze the clinical information and any attached medical image concisely "
+    "(2-4 brief sentences, under 80 words) inside <reasoning>...</reasoning> tags. "
+    "Then output your final answer inside <answer>...</answer> "
     "tags and your calibrated probability (between 0.00 and 1.00) that your answer is "
     "correct inside <confidence>...</confidence> tags. "
     "Respond strictly in this format:\n"
-    "<think>brief clinical reasoning</think>\n"
+    "<reasoning>brief clinical reasoning</reasoning>\n"
     "<answer>final answer</answer>\n"
     "<confidence>0.XX</confidence>"
 )
 
 SYSTEM_PROMPT_NO_CONF = (
     "You are a careful medical reasoning assistant for research benchmarking. "
-    "Analyze the clinical information and any attached medical image concisely inside "
-    "<think>...</think> tags. Then output your final answer inside <answer>...</answer> "
+    "Analyze the clinical information and any attached medical image concisely "
+    "(2-4 brief sentences, under 80 words) inside <reasoning>...</reasoning> tags. "
+    "Then output your final answer inside <answer>...</answer> "
     "tags. Respond strictly in this format:\n"
-    "<think>brief clinical reasoning</think>\n"
+    "<reasoning>brief clinical reasoning</reasoning>\n"
     "<answer>final answer</answer>"
 )
 
-_THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
+_REASONING_RE = re.compile(r"<reasoning>(.*?)</reasoning>", re.DOTALL | re.IGNORECASE)
 _ANSWER_RE = re.compile(r"<answer>(.*?)</answer>", re.DOTALL | re.IGNORECASE)
 _CONF_RE = re.compile(r"<confidence>(.*?)</confidence>", re.DOTALL | re.IGNORECASE)
 _FLOAT_RE = re.compile(r"[-+]?\d+(?:\.\d+)?%?")
@@ -173,7 +175,7 @@ def parse_response(
     valid_choices: Optional[Sequence[str]] = None,
     require_confidence: bool = True,
 ) -> ParsedResponse:
-    """Deterministically parse <think>, <answer>, and <confidence> tags."""
+    """Deterministically parse <reasoning>, <answer>, and <confidence> tags."""
     if not isinstance(text, str) or not text.strip():
         return ParsedResponse(
             answer=None,
@@ -184,7 +186,7 @@ def parse_response(
             confidence_ok=False,
         )
 
-    think_match = _THINK_RE.search(text)
+    think_match = _REASONING_RE.search(text)
     answer_match = _ANSWER_RE.search(text)
     conf_match = _CONF_RE.search(text)
 
@@ -198,7 +200,21 @@ def parse_response(
 
     parse_ok = answer is not None
     confidence_ok = confidence is not None
-    format_ok = bool(think) and parse_ok and (confidence_ok if require_confidence else True)
+    order_ok = (
+        think_match is not None
+        and answer_match is not None
+        and think_match.end() <= answer_match.start()
+        and (
+            not require_confidence
+            or (conf_match is not None and answer_match.end() <= conf_match.start())
+        )
+    )
+    format_ok = (
+        bool(think)
+        and parse_ok
+        and (confidence_ok if require_confidence else True)
+        and order_ok
+    )
 
     return ParsedResponse(
         answer=answer,

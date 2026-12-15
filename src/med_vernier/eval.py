@@ -607,16 +607,18 @@ def _generate_batch(
     return processor.batch_decode(new_tokens, skip_special_tokens=True)
 
 
-def _generate_batch_vllm(
+def _generate_batch_vllm_multi(
     llm: Any,
     processor: Any,
     examples: list[MedicalExample],
     include_confidence: bool,
     max_new_tokens: int,
     temperature: float,
+    num_samples: int = 1,
     lora_request: Any = None,
     seed: Optional[int] = None,
-) -> list[str]:
+) -> list[list[str]]:
+    """Generate ``num_samples`` completions per prompt via a single vLLM call (prefix-shared)."""
     from vllm import SamplingParams
 
     vllm_inputs: list[dict[str, Any]] = []
@@ -632,7 +634,9 @@ def _generate_batch_vllm(
         else:
             vllm_inputs.append({"prompt": prompt_str})
 
+    n = max(1, int(num_samples))
     sp_kwargs: dict[str, Any] = {
+        "n": n,
         "max_tokens": max_new_tokens,
         "temperature": temperature,
         "top_p": 0.9 if temperature > 0.0 else 1.0,
@@ -645,7 +649,44 @@ def _generate_batch_vllm(
     if lora_request is not None:
         gen_kwargs["lora_request"] = lora_request
     outputs = llm.generate(vllm_inputs, sampling_params, **gen_kwargs)
-    return [out.outputs[0].text if out.outputs else "" for out in outputs]
+    return [[cand.text for cand in out.outputs] if out.outputs else [""] * n for out in outputs]
+
+
+def _generate_batch_vllm(
+    llm: Any,
+    processor: Any,
+    examples: list[MedicalExample],
+    include_confidence: bool,
+    max_new_tokens: int,
+    temperature: float,
+    lora_request: Any = None,
+    seed: Optional[int] = None,
+) -> list[str]:
+    multi = _generate_batch_vllm_multi(
+        llm=llm,
+        processor=processor,
+        examples=examples,
+        include_confidence=include_confidence,
+        max_new_tokens=max_new_tokens,
+        temperature=temperature,
+        num_samples=1,
+        lora_request=lora_request,
+        seed=seed,
+    )
+    return [seqs[0] if seqs else "" for seqs in multi]
+
+
+def _dataset_default_chance(examples: Sequence[MedicalExample]) -> float:
+    """Compute per-dataset chance baseline 1/k from answer choices (fallback 0.5)."""
+    chances: list[float] = []
+    for ex in examples:
+        if ex.choices and len(ex.choices) > 0:
+            chances.append(1.0 / len(ex.choices))
+        elif ex.answer_type == "yesno":
+            chances.append(0.5)
+    if not chances:
+        return 0.5
+    return float(sum(chances) / len(chances))
 
 
 def evaluate_examples(
@@ -677,8 +718,67 @@ def evaluate_examples(
     ]
     records: list[PredictionRecord] = []
     done_keys = completed_keys if completed_keys is not None else set()
+    n_samples = max(1, int(num_samples))
 
-    for sample_idx in range(max(1, int(num_samples))):
+    # Fast path for vLLM multi-sample mining: generate all n_samples per prompt in one call
+    # so vision encoders & prompt KV prefixes run once instead of n_samples times.
+    if backend == "vllm" and n_samples > 1:
+        pending_multi = [
+            ex
+            for ex in perturbed
+            if any((ex.dataset, ex.id, k) not in done_keys for k in range(n_samples))
+        ]
+        for start in range(0, len(pending_multi), batch_size):
+            batch = pending_multi[start : start + batch_size]
+            raw_multi = _generate_batch_vllm_multi(
+                llm=model,
+                processor=processor,
+                examples=batch,
+                include_confidence=include_confidence,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                num_samples=n_samples,
+                lora_request=lora_request,
+                seed=seed,
+            )
+            batch_records: list[PredictionRecord] = []
+            for ex, sample_texts in zip(batch, raw_multi):
+                valid_choices = list(ex.choices.keys()) if ex.choices else None
+                for sample_idx, raw in enumerate(sample_texts):
+                    key = (ex.dataset, ex.id, sample_idx)
+                    if key in done_keys:
+                        continue
+                    parsed = parse_response(
+                        raw,
+                        answer_type=ex.answer_type,
+                        valid_choices=valid_choices,
+                        require_confidence=include_confidence,
+                    )
+                    correct = is_correct(parsed.answer, ex.answer, ex.answer_type)
+                    rec = PredictionRecord(
+                        id=ex.id,
+                        dataset=ex.dataset,
+                        gold_answer=ex.answer,
+                        pred_answer=parsed.answer,
+                        confidence=parsed.confidence,
+                        raw_output=raw,
+                        correct=correct,
+                        parse_ok=parsed.parse_ok,
+                        format_ok=parsed.format_ok,
+                        perturbation=perturbation,
+                        severity=severity,
+                        answer_logprobs=None,
+                        sample_idx=sample_idx,
+                    )
+                    batch_records.append(rec)
+                    done_keys.add(key)
+
+            if stream_path is not None and batch_records:
+                append_jsonl(stream_path, [r.to_dict() for r in batch_records])
+            records.extend(batch_records)
+        return records
+
+    for sample_idx in range(n_samples):
         pending = [
             ex for ex in perturbed if (ex.dataset, ex.id, sample_idx) not in done_keys
         ]
@@ -860,12 +960,16 @@ def main(argv: list[str] | None = None) -> None:
             stream_path=preds_path,
         )
         ds_recs = existing_by_ds.get(ds_name, []) + new_recs
-        per_dataset[ds_name] = summarize_predictions(ds_recs, seed=args.seed)
+        ds_chance = _dataset_default_chance(examples)
+        per_dataset[ds_name] = summarize_predictions(
+            ds_recs, seed=args.seed, default_chance=ds_chance
+        )
         all_records.extend(ds_recs)
         s = per_dataset[ds_name]
         print(
             f"[{ds_name}] n={s['n']} acc={s['accuracy']*100:.1f}% "
-            f"parse={s['parse_rate']*100:.1f}% ece={s['ece']} brier={s['brier']}"
+            f"parse={s['parse_rate']*100:.1f}% fmt={s['format_rate']*100:.1f}% "
+            f"ece={s['ece']} brier={s['brier']}"
         )
 
     from .metrics import macro_summarize

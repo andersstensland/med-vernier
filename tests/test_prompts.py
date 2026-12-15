@@ -30,7 +30,7 @@ def _gradient_img(offset: int = 0) -> Image.Image:
 
 
 def test_parse_strict_yesno_with_confidence() -> None:
-    text = "<think>Left lower lobe consolidation visible.</think>\n<answer>Yes</answer>\n<confidence>0.82</confidence>"
+    text = "<reasoning>Left lower lobe consolidation visible.</reasoning>\n<answer>Yes</answer>\n<confidence>0.82</confidence>"
     parsed = parse_response(text, answer_type="yesno", require_confidence=True)
     assert parsed.parse_ok is True
     assert parsed.format_ok is True
@@ -40,8 +40,24 @@ def test_parse_strict_yesno_with_confidence() -> None:
     assert "consolidation" in (parsed.think or "")
 
 
+def test_parse_enforces_reasoning_tag_and_strict_order() -> None:
+    # Legacy <think> tag is rejected for format_ok (Qwen3-VL-Instruct suppresses token 151667)
+    legacy = "<think>Left lower lobe consolidation.</think>\n<answer>yes</answer>\n<confidence>0.80</confidence>"
+    p_legacy = parse_response(legacy, answer_type="yesno", require_confidence=True)
+    assert p_legacy.parse_ok is True
+    assert p_legacy.confidence_ok is True
+    assert p_legacy.think is None
+    assert p_legacy.format_ok is False
+
+    # Post-hoc rationalization (answer before reasoning) fails format_ok
+    out_of_order = "<answer>yes</answer>\n<reasoning>Post-hoc rationale.</reasoning>\n<confidence>0.80</confidence>"
+    p_order = parse_response(out_of_order, answer_type="yesno", require_confidence=True)
+    assert p_order.parse_ok is True
+    assert p_order.format_ok is False
+
+
 def test_parse_mcq_variants_and_percentage_confidence() -> None:
-    text = "<think>Classic presentation.</think><answer>Option B.</answer><confidence>75%</confidence>"
+    text = "<reasoning>Classic presentation.</reasoning><answer>Option B.</answer><confidence>75%</confidence>"
     parsed = parse_response(
         text, answer_type="mcq", valid_choices=["A", "B", "C", "D"]
     )
@@ -52,14 +68,14 @@ def test_parse_mcq_variants_and_percentage_confidence() -> None:
 
 
 def test_parse_rejects_out_of_range_confidence_and_invalid_choice() -> None:
-    bad_choice = "<think>Guessing.</think><answer>Z</answer><confidence>0.5</confidence>"
+    bad_choice = "<reasoning>Guessing.</reasoning><answer>Z</answer><confidence>0.5</confidence>"
     p1 = parse_response(
         bad_choice, answer_type="mcq", valid_choices=["A", "B", "C", "D"]
     )
     assert p1.parse_ok is False
     assert p1.answer is None
 
-    bad_conf = "<think>Reason.</think><answer>no</answer><confidence>150%</confidence>"
+    bad_conf = "<reasoning>Reason.</reasoning><answer>no</answer><confidence>150%</confidence>"
     p2 = parse_response(bad_conf, answer_type="yesno", require_confidence=True)
     assert p2.parse_ok is True
     assert p2.confidence is None
@@ -109,7 +125,7 @@ def test_schema_medical_example_image_sync_and_prediction_record_fields() -> Non
         gold_answer="A",
         pred_answer="A",
         confidence=0.9,
-        raw_output="<think>ok</think><answer>A</answer><confidence>0.90</confidence>",
+        raw_output="<reasoning>ok</reasoning><answer>A</answer><confidence>0.90</confidence>",
         correct=True,
         parse_ok=True,
         format_ok=True,
@@ -242,17 +258,17 @@ def test_build_sft_record_and_rft_sft_records() -> None:
     assert assistant_msg["role"] == "assistant"
     assert isinstance(assistant_msg["content"], list)
     assert assistant_msg["content"][0]["type"] == "text"
-    assert "<think>Cardiothoracic ratio > 0.5.</think>" in assistant_msg["content"][0]["text"]
+    assert "<reasoning>Cardiothoracic ratio > 0.5.</reasoning>" in assistant_msg["content"][0]["text"]
     assert "<confidence>0.75</confidence>" in assistant_msg["content"][0]["text"]
 
-    # RFT: ex_1 has 3/4 correct -> confidence 0.75; ex_2 has 0/4 correct -> excluded
+    # RFT: ex_1 has 3/4 correct -> confidence 0.75; prefers format_ok rollout; ex_2 has 0/4 -> excluded
     rollouts = [
-        {"id": "ex_1", "dataset": "vqa_rad_train", "correct": False, "raw_output": "<think>Wrong.</think><answer>no</answer>"},
-        {"id": "ex_1", "dataset": "vqa_rad_train", "correct": True, "raw_output": "<think>Enlarged cardiac silhouette.</think><answer>yes</answer><confidence>0.90</confidence>"},
-        {"id": "ex_1", "dataset": "vqa_rad_train", "correct": True, "raw_output": "<think>CTR exceeds 50%.</think><answer>yes</answer>"},
-        {"id": "ex_1", "dataset": "vqa_rad_train", "correct": True, "raw_output": "<think>Big heart.</think><answer>yes</answer>"},
-        {"id": "ex_2", "dataset": "vqa_rad_train", "correct": False, "raw_output": "<think>Maybe fracture.</think><answer>yes</answer>"},
-        {"id": "ex_2", "dataset": "vqa_rad_train", "correct": False, "raw_output": "<think>Maybe fracture.</think><answer>yes</answer>"},
+        {"id": "ex_1", "dataset": "vqa_rad_train", "correct": False, "raw_output": "<reasoning>Wrong.</reasoning><answer>no</answer>"},
+        {"id": "ex_1", "dataset": "vqa_rad_train", "correct": True, "raw_output": "<reasoning>Missing conf trace.</reasoning><answer>yes</answer>"},
+        {"id": "ex_1", "dataset": "vqa_rad_train", "correct": True, "raw_output": "<reasoning>Enlarged cardiac silhouette.</reasoning><answer>yes</answer><confidence>0.90</confidence>"},
+        {"id": "ex_1", "dataset": "vqa_rad_train", "correct": True, "raw_output": "<reasoning>Big heart.</reasoning><answer>yes</answer>"},
+        {"id": "ex_2", "dataset": "vqa_rad_train", "correct": False, "raw_output": "<reasoning>Maybe fracture.</reasoning><answer>yes</answer>"},
+        {"id": "ex_2", "dataset": "vqa_rad_train", "correct": False, "raw_output": "<reasoning>Maybe fracture.</reasoning><answer>yes</answer>"},
     ]
     rft_records = build_rft_sft_records([ex1, ex2], rollouts, min_correct=1, include_confidence=True)
     assert len(rft_records) == 1
@@ -261,7 +277,7 @@ def test_build_sft_record_and_rft_sft_records() -> None:
     assert rft_records[0]["n_correct"] == 3
     assert rft_records[0]["n_rollouts"] == 4
     asst_text = rft_records[0]["messages"][2]["content"][0]["text"]
-    assert "<think>Enlarged cardiac silhouette.</think>" in asst_text
+    assert "<reasoning>Enlarged cardiac silhouette.</reasoning>" in asst_text
     assert "<confidence>0.75</confidence>" in asst_text
 
 

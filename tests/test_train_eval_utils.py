@@ -186,7 +186,7 @@ def test_eval_incremental_resume_skips_completed_and_streams(tmp_path: Path) -> 
         gold_answer="yes",
         pred_answer="yes",
         confidence=0.9,
-        raw_output="<think>ok</think><answer>yes</answer><confidence>0.9</confidence>",
+        raw_output="<reasoning>ok</reasoning><answer>yes</answer><confidence>0.9</confidence>",
         correct=True,
         parse_ok=True,
         format_ok=True,
@@ -221,7 +221,7 @@ def test_eval_incremental_resume_skips_completed_and_streams(tmp_path: Path) -> 
     def _fake_generate_batch(model, processor, examples, **kwargs):
         called_ids.extend(ex.id for ex in examples)
         return [
-            "<think>clear</think><answer>no</answer><confidence>0.8</confidence>"
+            "<reasoning>clear</reasoning><answer>no</answer><confidence>0.8</confidence>"
             for _ in examples
         ]
 
@@ -546,6 +546,76 @@ def test_build_sft_config_maps_warmup_ratio_for_transformers_5x() -> None:
     new_cfg = _build_sft_config(_NewSFTConfig, {"output_dir": "/tmp/run", "warmup_ratio": 0.05})
     assert new_cfg.warmup_steps == 0.05
     assert not hasattr(new_cfg, "warmup_ratio")
+
+
+def test_dataset_default_chance_and_vllm_multi_sample_resume(tmp_path: Path) -> None:
+    from med_vernier.eval import _dataset_default_chance
+
+    mcq4 = [
+        MedicalExample(
+            id="q1",
+            dataset="medqa_test",
+            modality="text",
+            question="Q?",
+            answer="A",
+            answer_type="mcq",
+            choices={"A": "1", "B": "2", "C": "3", "D": "4"},
+        )
+    ]
+    mcq10 = [
+        MedicalExample(
+            id="m1",
+            dataset="medxpertqa_mm_test",
+            modality="multimodal",
+            question="Q?",
+            answer="A",
+            answer_type="mcq",
+            choices={chr(ord("A") + i): str(i) for i in range(10)},
+        )
+    ]
+    yesno = [
+        MedicalExample(
+            id="v1",
+            dataset="vqa_rad_test",
+            modality="multimodal",
+            question="Normal?",
+            answer="yes",
+            answer_type="yesno",
+        )
+    ]
+    assert _dataset_default_chance(mcq4) == pytest.approx(0.25)
+    assert _dataset_default_chance(mcq10) == pytest.approx(0.10)
+    assert _dataset_default_chance(yesno) == pytest.approx(0.50)
+
+    preds_path = tmp_path / "vllm_multi_predictions.jsonl"
+    done = {("medqa_test", "q1", 0)}
+    calls: list[int] = []
+
+    def _fake_vllm_multi(llm, processor, examples, num_samples=1, **kwargs):
+        calls.append(num_samples)
+        return [
+            [
+                f"<reasoning>sample {k}</reasoning><answer>A</answer><confidence>0.80</confidence>"
+                for k in range(num_samples)
+            ]
+            for _ in examples
+        ]
+
+    with patch("med_vernier.eval._generate_batch_vllm_multi", side_effect=_fake_vllm_multi):
+        recs = evaluate_examples(
+            model=None,
+            processor=None,
+            examples=mcq4,
+            batch_size=8,
+            num_samples=4,
+            backend="vllm",
+            completed_keys=done,
+            stream_path=preds_path,
+        )
+
+    assert calls == [4]
+    assert [r.sample_idx for r in recs] == [1, 2, 3]
+    assert all(r.format_ok and r.parse_ok for r in recs)
 
 
 def test_build_grpo_config_guards_max_prompt_length_for_trl_028() -> None:

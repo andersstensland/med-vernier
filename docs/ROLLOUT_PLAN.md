@@ -17,7 +17,7 @@ Because A100 costs **~4.7× more CU/hr** than L4, A100 is only CU-efficient when
 | **Eval suite** (~7,915 items across 5 benchmarks) & perturbation sweeps | **L4 24 GB** | 4B inference is bandwidth / CPU-image-prep bound (~2.2–2.8× faster on A100 vs. 4.7× higher CU/hr). L4 is **~1.8× more CU-efficient**. With `--backend vllm`, full 5-benchmark eval on L4 drops from ~1.5–1.8 hr (~5 CU) to ~15–20 min (~1 CU). |
 | **Frontier `pass@8` & RFT rollout mining** (~4k train prompts × 8) | **L4 24 GB** | Pure batched inference. With vLLM on L4, ~32k rollouts take ~2.5–3.0 hr (~9 CU) vs. ~14–18 CU on A100. |
 | **4B LoRA SFT / Calibrated-RFT** (`configs/sft.yaml`, ~3.9k items, 2 epochs ≈ 480 steps) | **L4 24 GB** | 4-bit QLoRA (`r=16`, Unsloth gradient checkpointing) fits comfortably in 24 GB (~0.7–1.0 hr on L4 ≈ 2.5–3 CU; A100 is only ~2.4× faster ≈ 4.5–5 CU). |
-| **Short GRPO ablations** (200 steps, `G=4`, `bare_brier`, `brier_weight`/`kl_beta`) | **L4 24 GB** | Cheap directional signal with `max_pixels: 589824`, `finetune_vision_layers: false`, and `gpu_memory_utilization: 0.55` keeping vLLM colocate under 22 GB VRAM. |
+| **Short GRPO ablations** (200 steps, `G=4`, `bare_brier`, `brier_weight`/`kl_beta`) | **L4 24 GB** | Cheap directional signal with `max_pixels: 589824`, `max_completion_length: 256`, `finetune_vision_layers: false`, and `gpu_memory_utilization: 0.45` keeping vLLM colocate under 21 GB VRAM. |
 | **Hero GRPO runs** (Arms 2/3/4, RFT→GRPO, 400–600 steps, `G=8`) | **A100 40 GB** | On L4, multimodal `G=4` tightly squeezes 24 GB and increases zero-advantage variance. A100 fits `G=8`, larger KV cache, ~3.5–4.5× higher rollout throughput, finishes 600 steps in ~3 hr (well inside Colab session limits), and produces lower-variance group advantages. |
 | **8B scale-up** (`Qwen3-VL-8B-Instruct` SFT + GRPO) | **A100 40 GB** | 8B weights + vision encoder + vLLM colocate KV cache + GRPO activations exceed L4 24 GB VRAM. |
 
@@ -32,8 +32,8 @@ Planning rates: **L4 = 3.0 CU/hr**, **A100 = 14.0 CU/hr**. At midpoint rates (2.
 | **Phase 0: Smoke & Pipeline Verification** | 20-item eval smoke (`results/smoke/smoke_baseline.json`), 10-step SFT + resume smoke, 10-step GRPO + resume smoke, adapter reload & VRAM/throughput check | L4 | 2.0 | 3.0 | **6** |
 | **Phase 1a: Arm 0 Locked Baseline** | Full 5-benchmark eval (`baseline.json`) + `degraded-image` (`s=0.25, 0.5, 0.75`) + `noisy-text` (`s=0.25, 0.5`) | L4 | 4.0 | 3.0 | **12** |
 | **Phase 1b: External Zero-Shot Reference** | Zero-shot `Qwen3-VL-8B-Instruct` (or `MedGemma-4B-IT`) on full 5-bench + stress tests | L4 | 6.0 | 3.0 | **18** |
-| **Phase 2a: Arm 1 LoRA SFT / Calibrated-RFT (Seed 42)** | Standard SFT + Calibrated-RFT variant (`--rft-rollouts`) + full 5-bench & stress evals | L4 | 7.0 | 3.0 | **21** |
-| **Phase 2b: Frontier `pass@8` Mining** | 8× sampled rollouts (`--num-samples 8 --temperature 0.7`) on train pool (~4k prompts) → `frontier_train_ids_k8.json` (stratified 15% anchors) | L4 | 3.0 | 3.0 | **9** |
+| **Phase 2a: Frontier `pass@8` Mining** | 8× sampled rollouts (`--num-samples 8 --temperature 0.7`, native vLLM `n=8`) on contamination-checked train pool (~3.4k prompts) → `train_rollouts_k8_predictions.jsonl` + `frontier_train_ids_k8.json` (stratified 15% anchors) | L4 | 3.0 | 3.0 | **9** |
+| **Phase 2b: Arm 1 Calibrated-RFT & Naive SFT (Seed 42)** | Primary Arm 1 Calibrated-RFT (`--rft-rollouts` with authentic `<reasoning>` + empirical `c/k` confidence) + optional Naive label-only SFT ablation + full 5-bench & stress evals | L4 | 7.0 | 3.0 | **21** |
 | **Phase 3a: Single-Seed GRPO Pilots** | 4 arms (Binary, Brier, Stratified Frontier-Brier, RFT→Brier), seed 42, `G=8`, 400 steps (~2.0 hr each) | A100 | 8.0 | 14.0 | **112** |
 | **Phase 3b: Pilot Evals** | Full 5-bench + stress evals for all 4 Phase 3a arms (run on L4, separate from A100 train session) | L4 | 8.0 | 3.0 | **24** |
 | **Phase 3c: Hyperparam & Anti-Hack Ablations** | 4× 200-step `G=4` ablations (`configs/grpo_bare_brier.yaml`, `brier_weight ∈ {0.25, 0.75}`, `--scale-rewards false` unnormalized GRPO per Bereket & Leskovec 2025, `log_score`) + evals | L4 | 16.0 | 3.0 | **48** |
@@ -62,7 +62,7 @@ Never advance to the next compute tier until every criterion in the active gate 
 ### Gate G1 — After Phase 1 Arm 0 Baseline (36 CU spent; protects 964 CU)
 1. **Headroom & sanity:** `vqa_rad_test` and `path_vqa_test` accuracy in `(55%, 92%)`; `medqa_test > 35%`; `medxpertqa_mm_test >= 11%` *(above 10% random; published zero-shot `Qwen3-VL-4B` is ~13.4–13.5%)*; `parse_rate >= 95%` on every benchmark.
 2. **Calibration & perturbation signal:** Confidence std `> 0.05` (non-degenerate) or `AdaECE > 0.05` (clear miscalibration headroom); `degraded-image@0.5` drops Arm 0 accuracy by `>= 3 pp` without collapsing to random.
-3. **Contamination audit:** `contamination_report.json` verified across all 5 test benchmarks (including `medxpertqa_mm_test`) with perceptual image dHash + text dedup and overlap `< 10%` of train pool.
+3. **Contamination audit:** `contamination_report.json` verified across all 5 test benchmarks (including `medxpertqa_mm_test`) with perceptual image dHash + text dedup achieving **0% post-filter residual leakage** and documented raw purge breakdown (note: `vqa_rad_train` has ~43.6% raw image overlap with `vqa_rad_test` because VQA-RAD's official splits share 315 scans, yielding ~14.3% overall raw purge and `3,377` clean train items).
 4. **Immutable lock:** `baseline.json` and `baseline_predictions.jsonl` archived to both Google Drive and private HF Hub before any training begins.
 - **If G1 fails:** Fix prompt/data/parser issues before launching Phase 2.
 

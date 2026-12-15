@@ -4,7 +4,7 @@ output_dir: outputs/grpo_brier_frontier_qwen3vl4b
 seed: 42
 load_in_4bit: true
 fast_inference: true
-gpu_memory_utilization: 0.55
+gpu_memory_utilization: 0.45
 max_seq_length: 2048
 max_pixels: 589824
 finetune_vision_layers: false
@@ -39,10 +39,10 @@ gradient_accumulation_steps: 4
 num_generations: 4
 generation_batch_size: 4
 max_prompt_length: 1024
-max_completion_length: 384
+max_completion_length: 256
 learning_rate: 5.0e-6
 kl_beta: 0.04
-max_steps: 300
+max_steps: 400
 logging_steps: 5
 save_steps: 25
 save_total_limit: 2

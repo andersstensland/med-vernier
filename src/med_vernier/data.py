@@ -743,12 +743,12 @@ def build_sft_record(
     conf_val = 0.85 if confidence is None else max(0.0, min(1.0, float(confidence)))
     if include_confidence:
         assistant_text = (
-            f"<think>{think_text}</think>\n"
+            f"<reasoning>{think_text}</reasoning>\n"
             f"<answer>{example.answer}</answer>\n"
             f"<confidence>{conf_val:.2f}</confidence>"
         )
     else:
-        assistant_text = f"<think>{think_text}</think>\n<answer>{example.answer}</answer>"
+        assistant_text = f"<reasoning>{think_text}</reasoning>\n<answer>{example.answer}</answer>"
     messages.append(
         {"role": "assistant", "content": [{"type": "text", "text": assistant_text}]}
     )
@@ -765,7 +765,7 @@ def build_rft_sft_records(
     min_correct: int = 1,
     include_confidence: bool = True,
 ) -> list[dict[str, Any]]:
-    """Build rejection-sampled SFT records with verified <think> traces and empirical pass@K confidence."""
+    """Build rejection-sampled SFT records with verified <reasoning> traces and empirical pass@K confidence."""
     by_pair: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     by_id: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in rollout_rows:
@@ -788,20 +788,25 @@ def build_rft_sft_records(
 
         valid_choices = sorted(ex.choices.keys()) if ex.choices else None
         best_think: Optional[str] = None
+        fallback_think: Optional[str] = None
         for r in correct_rows:
-            candidate_think = r.get("think")
-            if not candidate_think:
-                raw_out = str(r.get("raw_output", ""))
-                parsed = parse_response(
-                    raw_out,
-                    answer_type=ex.answer_type,
-                    valid_choices=valid_choices,
-                    require_confidence=False,
-                )
-                candidate_think = parsed.think
+            raw_out = str(r.get("raw_output", ""))
+            parsed = parse_response(
+                raw_out,
+                answer_type=ex.answer_type,
+                valid_choices=valid_choices,
+                require_confidence=include_confidence,
+            )
+            candidate_think = r.get("think") or parsed.think
             if isinstance(candidate_think, str) and candidate_think.strip():
-                best_think = candidate_think.strip()
-                break
+                cleaned = candidate_think.strip()
+                if parsed.format_ok or bool(r.get("format_ok")):
+                    best_think = cleaned
+                    break
+                if fallback_think is None:
+                    fallback_think = cleaned
+        if best_think is None:
+            best_think = fallback_think
 
         if not best_think:
             continue
