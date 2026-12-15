@@ -3,11 +3,20 @@
 import math
 
 from med_vernier.metrics import (
+    adaptive_ece,
+    apply_platt_scaling,
+    aurc_and_eaurc,
     auroc_confidence,
     bootstrap_ci,
     brier_score_binary,
+    brier_skill_score,
     expected_calibration_error,
+    fit_platt_scaling,
+    fit_temperature_scaling,
+    holm_bonferroni,
+    macro_summarize,
     mcnemar_exact_pvalue,
+    paired_bootstrap_pvalue,
     selective_accuracy,
     summarize_predictions,
 )
@@ -63,5 +72,93 @@ def test_bootstrap_ci_and_summarize_predictions() -> None:
     assert math.isclose(summary["accuracy"], 0.5)
     assert math.isclose(summary["parse_rate"], 0.75)
     assert summary["n_with_confidence"] == 3
+    assert math.isclose(summary["conf_rate"], 0.75)
     assert summary["auroc"] == 1.0
+    assert summary["ada_ece"] is not None
+    assert summary["aurc"] is not None
+    assert summary["e_aurc"] == 0.0
+    assert summary["brier_skill_score"] is not None
     assert summary["mean_conf_correct"] > summary["mean_conf_wrong"]
+
+    # Missing-confidence imputation uses default_chance (e.g. 0.25 for 4-way MCQ)
+    summary_mcq = summarize_predictions(records, seed=42, default_chance=0.25)
+    # Record 4 is wrong, so imputing 0.25 vs 0.5 strictly reduces Brier score
+    assert summary_mcq["brier"] < summary["brier"]
+
+
+def test_adaptive_ece_aurc_and_brier_skill_score() -> None:
+    # Adaptive ECE: perfect vs maximally miscalibrated
+    assert math.isclose(
+        adaptive_ece([0.5, 0.5, 1.0, 1.0], [True, False, True, True], n_bins=2),
+        0.0,
+        abs_tol=1e-9,
+    )
+    assert math.isclose(
+        adaptive_ece([1.0, 1.0, 1.0], [False, False, False], n_bins=15),
+        1.0,
+        abs_tol=1e-9,
+    )
+
+    # AURC & E-AURC: perfect ranking -> E-AURC == 0.0
+    confs = [0.95, 0.90, 0.85, 0.30, 0.20]
+    ys = [True, True, True, False, False]
+    aurc_perf, eaurc_perf = aurc_and_eaurc(confs, ys)
+    assert math.isclose(eaurc_perf, 0.0, abs_tol=1e-9)
+    # Inverted ranking has strictly larger AURC and positive E-AURC
+    aurc_bad, eaurc_bad = aurc_and_eaurc(list(reversed(confs)), ys)
+    assert aurc_bad > aurc_perf
+    assert eaurc_bad > 0.0
+
+    # Order invariance under tied confidences
+    aurc_t1, _ = aurc_and_eaurc([0.5, 0.5, 0.5, 0.5], [True, True, False, False])
+    aurc_t2, _ = aurc_and_eaurc([0.5, 0.5, 0.5, 0.5], [False, False, True, True])
+    assert math.isclose(aurc_t1, aurc_t2, abs_tol=1e-9)
+
+    # Brier Skill Score: perfect = 1.0, base-rate = 0.0, all-same y = None
+    bss_perf = brier_skill_score([1.0, 0.0], [True, False])
+    bss_base = brier_skill_score([0.5, 0.5], [True, False])
+    assert bss_perf is not None and math.isclose(bss_perf, 1.0)
+    assert bss_base is not None and math.isclose(bss_base, 0.0)
+    assert brier_skill_score([0.8, 0.9], [True, True]) is None
+
+
+def test_paired_bootstrap_holm_and_macro_summarize() -> None:
+    assert paired_bootstrap_pvalue([1.0, 0.0, 1.0], [1.0, 0.0, 1.0]) == 1.0
+    p_sig = paired_bootstrap_pvalue([1.0] * 20, [0.0] * 20, n_resamples=1000, seed=42)
+    assert p_sig < 0.01
+
+    adj = holm_bonferroni({"ds_a": 0.01, "ds_b": 0.04, "ds_c": 0.03})
+    assert math.isclose(adj["ds_a"], 0.03, abs_tol=1e-9)
+    assert math.isclose(adj["ds_c"], 0.06, abs_tol=1e-9)
+    assert math.isclose(adj["ds_b"], 0.06, abs_tol=1e-9)
+
+    macro = macro_summarize(
+        {
+            "small_ds": {"n": 10, "accuracy": 0.80, "ada_ece": 0.04, "brier": 0.12, "auroc": 0.90, "aurc": 0.05},
+            "large_ds": {"n": 1000, "accuracy": 0.60, "ada_ece": 0.10, "brier": 0.24, "auroc": 0.70, "aurc": 0.15},
+        }
+    )
+    assert macro["n_datasets"] == 2
+    assert macro["total_n"] == 1010
+    assert math.isclose(macro["accuracy"], 0.70, abs_tol=1e-6)
+    assert math.isclose(macro["ada_ece"], 0.07, abs_tol=1e-6)
+    assert math.isclose(macro["aurc"], 0.10, abs_tol=1e-6)
+
+
+def test_platt_and_temperature_scaling_reduce_overconfidence() -> None:
+    # Overconfident model: predicts 0.95 on 70% accurate easy items and 0.80 on 40% hard items
+    confs = [0.95] * 20 + [0.80] * 20
+    ys = ([True] * 14 + [False] * 6) + ([True] * 8 + [False] * 12)
+
+    raw_brier = sum(brier_score_binary(p, y) for p, y in zip(confs, ys)) / len(ys)
+
+    a, b = fit_platt_scaling(confs, ys)
+    cal_platt = apply_platt_scaling(confs, a, b)
+    platt_brier = sum(brier_score_binary(p, y) for p, y in zip(cal_platt, ys)) / len(ys)
+    assert platt_brier < raw_brier
+
+    temp = fit_temperature_scaling(confs, ys)
+    assert temp > 1.0  # softens overconfident logits
+    cal_temp = apply_platt_scaling(confs, 1.0 / temp, 0.0)
+    temp_brier = sum(brier_score_binary(p, y) for p, y in zip(cal_temp, ys)) / len(ys)
+    assert temp_brier < raw_brier

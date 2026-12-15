@@ -59,8 +59,9 @@ def build_prompt_text(
     parts: list[str] = []
     if example.context:
         parts.append(f"Clinical context:\n{example.context.strip()}")
-    parts.append(f"Question:\n{example.question.strip()}")
-    if example.choices:
+    question_text = example.question.strip()
+    parts.append(f"Question:\n{question_text}")
+    if example.choices and "answer choices:" not in question_text.lower():
         choice_lines = [
             f"{key}. {val}" for key, val in sorted(example.choices.items())
         ]
@@ -75,24 +76,33 @@ def build_prompt_text(
 
 
 def build_messages(
-    example: MedicalExample, include_confidence: bool = True
+    example: MedicalExample,
+    include_confidence: bool = True,
+    embed_pil: bool = True,
 ) -> list[dict[str, Any]]:
-    """Build Qwen3-VL / OpenAI-compatible chat messages for multimodal or text input."""
+    """Build Qwen3-VL / OpenAI-compatible chat messages with uniform list[dict] content."""
     system_text = (
         SYSTEM_PROMPT_WITH_CONF if include_confidence else SYSTEM_PROMPT_NO_CONF
     )
     user_text = build_prompt_text(example, include_confidence=include_confidence)
 
-    if example.modality == "multimodal" and example.image is not None:
-        user_content: Any = [
-            {"type": "image", "image": example.image},
-            {"type": "text", "text": user_text},
-        ]
-    else:
-        user_content = user_text
+    images = (
+        list(example.images)
+        if getattr(example, "images", None)
+        else ([example.image] if example.image is not None else [])
+    )
+
+    user_content: list[dict[str, Any]] = []
+    if example.modality == "multimodal" and images:
+        for img in images:
+            if embed_pil:
+                user_content.append({"type": "image", "image": img})
+            else:
+                user_content.append({"type": "image"})
+    user_content.append({"type": "text", "text": user_text})
 
     return [
-        {"role": "system", "content": system_text},
+        {"role": "system", "content": [{"type": "text", "text": system_text}]},
         {"role": "user", "content": user_content},
     ]
 

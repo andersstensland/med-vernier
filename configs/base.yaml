@@ -1,7 +1,9 @@
 arm: base
 model_id: Qwen/Qwen3-VL-4B-Instruct
+backend: vllm
 load_in_4bit: true
 seed: 42
+max_pixels: 589824
 eval_datasets:
   - vqa_rad_test
   - path_vqa_test

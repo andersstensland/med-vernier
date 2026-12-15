@@ -21,8 +21,9 @@ Mathematical derivation for ``brier_calibrated_reward``:
 
 from __future__ import annotations
 
+import math
 import re
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 from .prompts import parse_response
 from .schema import AnswerType
@@ -77,20 +78,44 @@ def _broadcast(value: Any, n: int) -> list[Any]:
     return [value] * n
 
 
+def _broadcast_valid_choices(
+    valid_choices: Any, n: int
+) -> list[Optional[Sequence[str]]]:
+    """Broadcast per-item or shared valid_choices, mapping empty sequences to None."""
+    if valid_choices is None:
+        return [None] * n
+    if isinstance(valid_choices, (list, tuple)):
+        if len(valid_choices) == 0:
+            return [None] * n
+        if all(isinstance(x, str) for x in valid_choices):
+            return [list(valid_choices)] * n
+        return [
+            list(vc) if isinstance(vc, (list, tuple, set)) and len(vc) > 0 else None
+            for vc in valid_choices
+        ]
+    return [None] * n
+
+
 def format_reward(
     completions: Sequence[Any],
     answer_type: Sequence[AnswerType] | AnswerType = "yesno",
     require_confidence: bool = True,
     weight: float = 0.2,
+    valid_choices: Optional[Sequence[Any]] = None,
     **kwargs: Any,
 ) -> list[float]:
     """Reward strict XML reasoning/answer/(confidence) structure."""
-    types = _broadcast(answer_type, len(completions))
+    n = len(completions)
+    types = _broadcast(answer_type, n)
+    choices_list = _broadcast_valid_choices(valid_choices, n)
     scores: list[float] = []
-    for comp, atype in zip(completions, types):
+    for comp, atype, vchoices in zip(completions, types, choices_list):
         text = extract_completion_text(comp)
         parsed = parse_response(
-            text, atype, require_confidence=require_confidence
+            text,
+            atype,
+            valid_choices=vchoices,
+            require_confidence=require_confidence,
         )
         if parsed.format_ok:
             scores.append(float(weight))
@@ -105,14 +130,19 @@ def binary_accuracy_reward(
     completions: Sequence[Any],
     answer: Sequence[str],
     answer_type: Sequence[AnswerType] | AnswerType = "yesno",
+    valid_choices: Optional[Sequence[Any]] = None,
     **kwargs: Any,
 ) -> list[float]:
     """Standard RLVR binary correctness reward in {0.0, 1.0}."""
-    types = _broadcast(answer_type, len(completions))
+    n = len(completions)
+    types = _broadcast(answer_type, n)
+    choices_list = _broadcast_valid_choices(valid_choices, n)
     scores: list[float] = []
-    for comp, gold, atype in zip(completions, answer, types):
+    for comp, gold, atype, vchoices in zip(completions, answer, types, choices_list):
         text = extract_completion_text(comp)
-        parsed = parse_response(text, atype, require_confidence=False)
+        parsed = parse_response(
+            text, atype, valid_choices=vchoices, require_confidence=False
+        )
         scores.append(1.0 if is_correct(parsed.answer, gold, atype) else 0.0)
     return scores
 
@@ -122,6 +152,7 @@ def brier_calibrated_reward(
     answer: Sequence[str],
     answer_type: Sequence[AnswerType] | AnswerType = "yesno",
     brier_weight: float = 0.5,
+    valid_choices: Optional[Sequence[Any]] = None,
     **kwargs: Any,
 ) -> list[float]:
     """Anti-hack proper scoring rule reward: y + brier_weight * (1 - (p - y)^2).
@@ -135,11 +166,15 @@ def brier_calibrated_reward(
             f"brier_weight must be in (0, 1) to guarantee anti-hack dominance, got {brier_weight}"
         )
 
-    types = _broadcast(answer_type, len(completions))
+    n = len(completions)
+    types = _broadcast(answer_type, n)
+    choices_list = _broadcast_valid_choices(valid_choices, n)
     scores: list[float] = []
-    for comp, gold, atype in zip(completions, answer, types):
+    for comp, gold, atype, vchoices in zip(completions, answer, types, choices_list):
         text = extract_completion_text(comp)
-        parsed = parse_response(text, atype, require_confidence=True)
+        parsed = parse_response(
+            text, atype, valid_choices=vchoices, require_confidence=True
+        )
         if not parsed.parse_ok:
             scores.append(0.0)
             continue
@@ -155,10 +190,85 @@ def brier_calibrated_reward(
     return scores
 
 
+def bare_brier_reward(
+    completions: Sequence[Any],
+    answer: Sequence[str],
+    answer_type: Sequence[AnswerType] | AnswerType = "yesno",
+    valid_choices: Optional[Sequence[Any]] = None,
+    **kwargs: Any,
+) -> list[float]:
+    """Bare Brier reward: 1.0 - (p - y)^2 (no y dominance term; anti-hack ablation)."""
+    n = len(completions)
+    types = _broadcast(answer_type, n)
+    choices_list = _broadcast_valid_choices(valid_choices, n)
+    scores: list[float] = []
+    for comp, gold, atype, vchoices in zip(completions, answer, types, choices_list):
+        text = extract_completion_text(comp)
+        parsed = parse_response(
+            text, atype, valid_choices=vchoices, require_confidence=True
+        )
+        if not parsed.parse_ok or parsed.confidence is None:
+            scores.append(0.0)
+            continue
+
+        y = 1.0 if is_correct(parsed.answer, gold, atype) else 0.0
+        p = parsed.confidence
+        scores.append(1.0 - (p - y) ** 2)
+    return scores
+
+
+def log_score_calibrated_reward(
+    completions: Sequence[Any],
+    answer: Sequence[str],
+    answer_type: Sequence[AnswerType] | AnswerType = "yesno",
+    brier_weight: float = 0.5,
+    valid_choices: Optional[Sequence[Any]] = None,
+    min_prob: float = 0.05,
+    **kwargs: Any,
+) -> list[float]:
+    """Bounded proper log-score reward:
+    y + brier_weight * (1.0 + log(clip(p_y, min_prob, 1.0)) / abs(log(min_prob))),
+    where p_y = p if y == 1 else 1 - p.
+    """
+    if not (0.0 < brier_weight < 1.0):
+        raise ValueError(
+            f"brier_weight must be in (0, 1) to guarantee anti-hack dominance, got {brier_weight}"
+        )
+    if not (0.0 < min_prob < 0.5):
+        raise ValueError(f"min_prob must be in (0, 0.5), got {min_prob}")
+
+    denom = abs(math.log(min_prob))
+    n = len(completions)
+    types = _broadcast(answer_type, n)
+    choices_list = _broadcast_valid_choices(valid_choices, n)
+    scores: list[float] = []
+    for comp, gold, atype, vchoices in zip(completions, answer, types, choices_list):
+        text = extract_completion_text(comp)
+        parsed = parse_response(
+            text, atype, valid_choices=vchoices, require_confidence=True
+        )
+        if not parsed.parse_ok:
+            scores.append(0.0)
+            continue
+
+        y = 1.0 if is_correct(parsed.answer, gold, atype) else 0.0
+        if parsed.confidence is None:
+            scores.append(y)
+            continue
+
+        p = parsed.confidence
+        p_y = p if y == 1.0 else (1.0 - p)
+        clipped = min(1.0, max(min_prob, p_y))
+        log_skill = 1.0 + math.log(clipped) / denom
+        scores.append(y + brier_weight * log_skill)
+    return scores
+
+
 def make_reward_funcs(
     mode: str = "brier",
     brier_weight: float = 0.5,
     format_weight: float = 0.2,
+    require_confidence: bool = True,
 ) -> list[Callable[..., list[float]]]:
     """Build reward function list for TRL GRPOTrainer."""
     if mode == "binary":
@@ -166,8 +276,9 @@ def make_reward_funcs(
             return format_reward(
                 completions,
                 answer_type=kwargs.get("answer_type", "yesno"),
-                require_confidence=False,
+                require_confidence=require_confidence,
                 weight=format_weight,
+                valid_choices=kwargs.get("valid_choices"),
             )
 
         def _acc(completions: Sequence[Any], **kwargs: Any) -> list[float]:
@@ -175,6 +286,7 @@ def make_reward_funcs(
                 completions,
                 answer=kwargs["answer"],
                 answer_type=kwargs.get("answer_type", "yesno"),
+                valid_choices=kwargs.get("valid_choices"),
             )
 
         _fmt.__name__ = "format_reward"
@@ -188,6 +300,7 @@ def make_reward_funcs(
                 answer_type=kwargs.get("answer_type", "yesno"),
                 require_confidence=True,
                 weight=format_weight,
+                valid_choices=kwargs.get("valid_choices"),
             )
 
         def _brier(completions: Sequence[Any], **kwargs: Any) -> list[float]:
@@ -196,10 +309,59 @@ def make_reward_funcs(
                 answer=kwargs["answer"],
                 answer_type=kwargs.get("answer_type", "yesno"),
                 brier_weight=brier_weight,
+                valid_choices=kwargs.get("valid_choices"),
             )
 
         _fmt.__name__ = "format_reward"
         _brier.__name__ = "brier_calibrated_reward"
         return [_brier, _fmt]
 
-    raise ValueError(f"Unknown reward mode: {mode!r} (expected 'binary' or 'brier')")
+    if mode == "bare_brier":
+        def _fmt(completions: Sequence[Any], **kwargs: Any) -> list[float]:
+            return format_reward(
+                completions,
+                answer_type=kwargs.get("answer_type", "yesno"),
+                require_confidence=True,
+                weight=format_weight,
+                valid_choices=kwargs.get("valid_choices"),
+            )
+
+        def _bare_brier(completions: Sequence[Any], **kwargs: Any) -> list[float]:
+            return bare_brier_reward(
+                completions,
+                answer=kwargs["answer"],
+                answer_type=kwargs.get("answer_type", "yesno"),
+                valid_choices=kwargs.get("valid_choices"),
+            )
+
+        _fmt.__name__ = "format_reward"
+        _bare_brier.__name__ = "bare_brier_reward"
+        return [_bare_brier, _fmt]
+
+    if mode == "log_score":
+        def _fmt(completions: Sequence[Any], **kwargs: Any) -> list[float]:
+            return format_reward(
+                completions,
+                answer_type=kwargs.get("answer_type", "yesno"),
+                require_confidence=True,
+                weight=format_weight,
+                valid_choices=kwargs.get("valid_choices"),
+            )
+
+        def _log_score(completions: Sequence[Any], **kwargs: Any) -> list[float]:
+            return log_score_calibrated_reward(
+                completions,
+                answer=kwargs["answer"],
+                answer_type=kwargs.get("answer_type", "yesno"),
+                brier_weight=brier_weight,
+                valid_choices=kwargs.get("valid_choices"),
+            )
+
+        _fmt.__name__ = "format_reward"
+        _log_score.__name__ = "log_score_calibrated_reward"
+        return [_log_score, _fmt]
+
+    raise ValueError(
+        f"Unknown reward mode: {mode!r} "
+        "(expected 'binary', 'brier', 'bare_brier', or 'log_score')"
+    )

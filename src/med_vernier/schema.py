@@ -26,8 +26,19 @@ class MedicalExample:
     choices: Optional[dict[str, str]] = None
     context: Optional[str] = None
     image: Any = None  # PIL.Image.Image when loaded in memory
+    images: list[Any] = field(default_factory=list)
     image_path: Optional[str] = None
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.images is None:
+            self.images = []
+        else:
+            self.images = list(self.images)
+        if self.images and self.image is None:
+            self.image = self.images[0]
+        elif self.image is not None and not self.images:
+            self.images = [self.image]
 
     def to_metadata_dict(self) -> dict[str, Any]:
         """Serialize without raw PIL image bytes."""
@@ -72,12 +83,20 @@ class PredictionRecord:
     format_ok: bool = False
     perturbation: str = "none"
     severity: float = 0.0
+    answer_logprobs: Optional[dict[str, float]] = None
+    sample_idx: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PredictionRecord":
+        raw_logprobs = data.get("answer_logprobs")
+        answer_logprobs = (
+            {str(k): float(v) for k, v in raw_logprobs.items()}
+            if isinstance(raw_logprobs, dict)
+            else None
+        )
         return cls(
             id=str(data["id"]),
             dataset=str(data["dataset"]),
@@ -90,6 +109,8 @@ class PredictionRecord:
             format_ok=bool(data.get("format_ok", False)),
             perturbation=str(data.get("perturbation", "none")),
             severity=float(data.get("severity", 0.0)),
+            answer_logprobs=answer_logprobs,
+            sample_idx=int(data.get("sample_idx", 0)),
         )
 
 

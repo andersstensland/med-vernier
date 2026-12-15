@@ -1,9 +1,32 @@
-"""Tests for prompt building and deterministic XML response parsing."""
+"""Tests for prompt building, XML parsing, schema sync, and SFT/GRPO data helpers."""
 
+from pathlib import Path
+from typing import Any
+
+import pytest
 from PIL import Image
 
+from med_vernier.data import (
+    DATASET_REGISTRY,
+    _parse_options,
+    _resolve_medxpert_images,
+    _select_indices_before_decode,
+    build_grpo_record,
+    build_rft_sft_records,
+    build_sft_record,
+    split_train_val_grouped,
+)
 from med_vernier.prompts import build_messages, build_prompt_text, parse_response
-from med_vernier.schema import MedicalExample
+from med_vernier.schema import MedicalExample, PredictionRecord
+
+
+def _gradient_img(offset: int = 0) -> Image.Image:
+    img = Image.new("RGB", (32, 32))
+    px = img.load()
+    for y in range(32):
+        for x in range(32):
+            px[x, y] = ((x * 8 + offset) % 256, (y * 8 + offset) % 256, (x + y + offset) % 256)
+    return img
 
 
 def test_parse_strict_yesno_with_confidence() -> None:
@@ -50,7 +73,63 @@ def test_parse_missing_tags_never_silently_passes() -> None:
     assert p.answer is None
 
 
-def test_build_messages_multimodal_and_text() -> None:
+def test_schema_medical_example_image_sync_and_prediction_record_fields() -> None:
+    img1 = Image.new("RGB", (16, 16), color=(10, 20, 30))
+    img2 = Image.new("RGB", (16, 16), color=(40, 50, 60))
+
+    # Single image -> populates images[0]
+    ex_single = MedicalExample(
+        id="s1",
+        dataset="vqa_rad_test",
+        modality="multimodal",
+        question="Normal?",
+        answer="yes",
+        answer_type="yesno",
+        image=img1,
+    )
+    assert ex_single.images == [img1]
+
+    # Multi-image -> populates image = images[0]
+    ex_multi = MedicalExample(
+        id="m1",
+        dataset="medxpertqa_mm_test",
+        modality="multimodal",
+        question="Compare scans.",
+        answer="A",
+        answer_type="mcq",
+        images=[img1, img2],
+    )
+    assert ex_multi.image is img1
+    assert ex_multi.images == [img1, img2]
+
+    # PredictionRecord answer_logprobs + sample_idx roundtrip
+    rec = PredictionRecord(
+        id="p1",
+        dataset="medqa_test",
+        gold_answer="A",
+        pred_answer="A",
+        confidence=0.9,
+        raw_output="<think>ok</think><answer>A</answer><confidence>0.90</confidence>",
+        correct=True,
+        parse_ok=True,
+        format_ok=True,
+        answer_logprobs={"A": -0.1, "B": -2.5},
+        sample_idx=3,
+    )
+    restored = PredictionRecord.from_dict(rec.to_dict())
+    assert restored.answer_logprobs == {"A": -0.1, "B": -2.5}
+    assert restored.sample_idx == 3
+
+    # Backwards-compatible from_dict without new fields
+    legacy = rec.to_dict()
+    legacy.pop("answer_logprobs")
+    legacy.pop("sample_idx")
+    restored_legacy = PredictionRecord.from_dict(legacy)
+    assert restored_legacy.answer_logprobs is None
+    assert restored_legacy.sample_idx == 0
+
+
+def test_build_messages_uniform_list_dict_multimodal_and_text() -> None:
     img = Image.new("RGB", (64, 64), color=(128, 128, 128))
     mm_ex = MedicalExample(
         id="vqa_1",
@@ -61,12 +140,22 @@ def test_build_messages_multimodal_and_text() -> None:
         answer_type="yesno",
         image=img,
     )
-    msgs = build_messages(mm_ex, include_confidence=True)
+    msgs = build_messages(mm_ex, include_confidence=True, embed_pil=True)
     assert len(msgs) == 2
+    assert isinstance(msgs[0]["content"], list)
+    assert msgs[0]["content"][0]["type"] == "text"
     assert isinstance(msgs[1]["content"], list)
-    assert msgs[1]["content"][0]["type"] == "image"
-    assert msgs[1]["content"][0]["image"] is img
+    assert msgs[1]["content"][0] == {"type": "image", "image": img}
+    assert msgs[1]["content"][1]["type"] == "text"
 
+    # embed_pil=False emits PyArrow/GRPO-safe image placeholders
+    msgs_no_pil = build_messages(mm_ex, include_confidence=True, embed_pil=False)
+    assert msgs_no_pil[0]["content"][0]["type"] == "text"
+    assert msgs_no_pil[1]["content"][0] == {"type": "image"}
+    assert "image" not in msgs_no_pil[1]["content"][0]
+    assert msgs_no_pil[1]["content"][1]["type"] == "text"
+
+    # Text-only also uses uniform list[dict] content blocks
     txt_ex = MedicalExample(
         id="medqa_1",
         dataset="medqa_test",
@@ -77,5 +166,272 @@ def test_build_messages_multimodal_and_text() -> None:
         choices={"A": "Aspirin", "B": "Amoxicillin", "C": "Insulin", "D": "Folate"},
     )
     txt_msgs = build_messages(txt_ex, include_confidence=False)
-    assert isinstance(txt_msgs[1]["content"], str)
+    assert isinstance(txt_msgs[0]["content"], list)
+    assert txt_msgs[0]["content"][0]["type"] == "text"
+    assert isinstance(txt_msgs[1]["content"], list)
+    assert len(txt_msgs[1]["content"]) == 1
+    assert txt_msgs[1]["content"][0]["type"] == "text"
     assert "A. Aspirin" in build_prompt_text(txt_ex, include_confidence=False)
+
+
+def test_build_messages_multi_image_support() -> None:
+    img1 = Image.new("RGB", (32, 32), color=(10, 10, 10))
+    img2 = Image.new("RGB", (32, 32), color=(200, 200, 200))
+    ex = MedicalExample(
+        id="mx_multi",
+        dataset="medxpertqa_mm_test",
+        modality="multimodal",
+        question="Compare the pre- and post-contrast MRI slices.",
+        answer="B",
+        answer_type="mcq",
+        choices={"A": "Glioma", "B": "Meningioma"},
+        images=[img1, img2],
+    )
+    msgs_pil = build_messages(ex, include_confidence=True, embed_pil=True)
+    assert len(msgs_pil[1]["content"]) == 3
+    assert msgs_pil[1]["content"][0] == {"type": "image", "image": img1}
+    assert msgs_pil[1]["content"][1] == {"type": "image", "image": img2}
+    assert msgs_pil[1]["content"][2]["type"] == "text"
+
+    msgs_no_pil = build_messages(ex, include_confidence=True, embed_pil=False)
+    assert msgs_no_pil[1]["content"][:2] == [{"type": "image"}, {"type": "image"}]
+
+
+def test_build_prompt_text_no_duplicate_options_for_medxpertqa() -> None:
+    ex = MedicalExample(
+        id="mx_1",
+        dataset="medxpertqa_mm_test",
+        modality="multimodal",
+        question=(
+            "Which lesion is shown?\n"
+            "Answer Choices: (A) Cyst (B) Abscess (C) Hemangioma (D) Lipoma"
+        ),
+        answer="C",
+        answer_type="mcq",
+        choices={"A": "Cyst", "B": "Abscess", "C": "Hemangioma", "D": "Lipoma"},
+    )
+    prompt = build_prompt_text(ex, include_confidence=True)
+    assert "Answer Choices:" in prompt
+    assert "Options:\n" not in prompt
+
+
+def test_build_sft_record_and_rft_sft_records() -> None:
+    img = Image.new("RGB", (16, 16), color=(100, 100, 100))
+    ex1 = MedicalExample(
+        id="ex_1",
+        dataset="vqa_rad_train",
+        modality="multimodal",
+        question="Is there cardiomegaly?",
+        answer="yes",
+        answer_type="yesno",
+        image=img,
+    )
+    ex2 = MedicalExample(
+        id="ex_2",
+        dataset="vqa_rad_train",
+        modality="multimodal",
+        question="Is there a fracture?",
+        answer="no",
+        answer_type="yesno",
+        image=img,
+    )
+
+    sft_rec = build_sft_record(ex1, include_confidence=True, think="Cardiothoracic ratio > 0.5.", confidence=0.75)
+    assert len(sft_rec["messages"]) == 3
+    assistant_msg = sft_rec["messages"][2]
+    assert assistant_msg["role"] == "assistant"
+    assert isinstance(assistant_msg["content"], list)
+    assert assistant_msg["content"][0]["type"] == "text"
+    assert "<think>Cardiothoracic ratio > 0.5.</think>" in assistant_msg["content"][0]["text"]
+    assert "<confidence>0.75</confidence>" in assistant_msg["content"][0]["text"]
+
+    # RFT: ex_1 has 3/4 correct -> confidence 0.75; ex_2 has 0/4 correct -> excluded
+    rollouts = [
+        {"id": "ex_1", "dataset": "vqa_rad_train", "correct": False, "raw_output": "<think>Wrong.</think><answer>no</answer>"},
+        {"id": "ex_1", "dataset": "vqa_rad_train", "correct": True, "raw_output": "<think>Enlarged cardiac silhouette.</think><answer>yes</answer><confidence>0.90</confidence>"},
+        {"id": "ex_1", "dataset": "vqa_rad_train", "correct": True, "raw_output": "<think>CTR exceeds 50%.</think><answer>yes</answer>"},
+        {"id": "ex_1", "dataset": "vqa_rad_train", "correct": True, "raw_output": "<think>Big heart.</think><answer>yes</answer>"},
+        {"id": "ex_2", "dataset": "vqa_rad_train", "correct": False, "raw_output": "<think>Maybe fracture.</think><answer>yes</answer>"},
+        {"id": "ex_2", "dataset": "vqa_rad_train", "correct": False, "raw_output": "<think>Maybe fracture.</think><answer>yes</answer>"},
+    ]
+    rft_records = build_rft_sft_records([ex1, ex2], rollouts, min_correct=1, include_confidence=True)
+    assert len(rft_records) == 1
+    assert rft_records[0]["id"] == "ex_1"
+    assert rft_records[0]["pass_rate"] == pytest.approx(0.75)
+    assert rft_records[0]["n_correct"] == 3
+    assert rft_records[0]["n_rollouts"] == 4
+    asst_text = rft_records[0]["messages"][2]["content"][0]["text"]
+    assert "<think>Enlarged cardiac silhouette.</think>" in asst_text
+    assert "<confidence>0.75</confidence>" in asst_text
+
+
+def test_split_train_val_grouped_prevents_image_leakage() -> None:
+    # 5 distinct images, 3 questions each = 15 examples
+    examples: list[MedicalExample] = []
+    for g in range(5):
+        img = _gradient_img(offset=g * 47)
+        for q_idx in range(3):
+            examples.append(
+                MedicalExample(
+                    id=f"g{g}_q{q_idx}",
+                    dataset="vqa_rad_train",
+                    modality="multimodal",
+                    question=f"Question {q_idx} on image {g}?",
+                    answer="yes",
+                    answer_type="yesno",
+                    image=img,
+                    image_path=f"img_{g}.png",
+                )
+            )
+    train_ex, val_ex = split_train_val_grouped(examples, val_fraction=0.2, seed=42)
+    assert len(train_ex) + len(val_ex) == len(examples)
+    assert len(val_ex) >= 3
+    train_paths = {e.image_path for e in train_ex}
+    val_paths = {e.image_path for e in val_ex}
+    assert train_paths.isdisjoint(val_paths)
+
+
+def test_registry_new_datasets_and_helpers(tmp_path: Path) -> None:
+    for ds_name in (
+        "slake_train",
+        "slake_test",
+        "omnimedvqa_train",
+        "omnimedvqa_id_test",
+        "omnimedvqa_ood_test",
+        "pmc_vqa_train",
+    ):
+        assert ds_name in DATASET_REGISTRY
+
+    # _parse_options supports both dict and list
+    assert _parse_options({"a": "One", "b": "Two"}) == {"A": "One", "B": "Two"}
+    assert _parse_options(["Alpha", "Beta", "Gamma"]) == {"A": "Alpha", "B": "Beta", "C": "Gamma"}
+
+    # _resolve_medxpert_images loads ALL images in row["images"]
+    p1 = tmp_path / "img1.png"
+    p2 = tmp_path / "img2.png"
+    Image.new("RGB", (8, 8), color=(1, 2, 3)).save(p1)
+    Image.new("RGB", (8, 8), color=(4, 5, 6)).save(p2)
+    imgs, first_path = _resolve_medxpert_images({"images": ["img1.png", "img2.png"]}, tmp_path)
+    assert len(imgs) == 2
+    assert first_path == str(p1)
+
+    # _select_indices_before_decode subsamples without decoding images
+    class _LazyDataset:
+        column_names = ["answer", "image"]
+
+        def __init__(self, answers: list[str]) -> None:
+            self._answers = answers
+            self.decoded: list[int] = []
+
+        def __len__(self) -> int:
+            return len(self._answers)
+
+        def __getitem__(self, key: Any) -> Any:
+            if isinstance(key, str):
+                if key == "answer":
+                    return self._answers
+                raise AssertionError(f"Should not read heavy column {key!r}")
+            self.decoded.append(key)
+            return {"answer": self._answers[key], "image": None}
+
+    lazy = _LazyDataset(["yes", "no", "maybe", "yes", "no", "yes"])
+    selected = _select_indices_before_decode(
+        "vqa_rad_train", lazy, limit=2, seed=42, closed_only=True
+    )
+    assert len(selected) == 2
+    assert all(lazy._answers[i] in {"yes", "no"} for i in selected)
+    assert lazy.decoded == []
+
+    # build_grpo_record emits embed_pil=False prompt and list[str] valid_choices
+    ex = MedicalExample(
+        id="g1",
+        dataset="medqa_train",
+        modality="text",
+        question="Q?",
+        answer="A",
+        answer_type="mcq",
+        choices={"A": "x", "B": "y"},
+    )
+    grpo_row = build_grpo_record(ex, include_confidence=True)
+    assert grpo_row["valid_choices"] == ["A", "B"]
+    assert grpo_row["prompt"][0]["content"][0]["type"] == "text"
+
+
+def test_medxpert_images_failure_raises_runtime_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+    import types
+    from med_vernier.data import _ensure_medxpert_images_dir
+
+    fake_hub = types.SimpleNamespace(
+        hf_hub_download=lambda **kwargs: (_ for _ in ()).throw(OSError("network error"))
+    )
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
+    with pytest.raises(RuntimeError, match="Failed to download"):
+        _ensure_medxpert_images_dir(tmp_path)
+
+
+def test_build_grpo_dataset_schema_and_image_cast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+    from med_vernier.data import build_grpo_dataset
+
+    class _FakeHFImage:
+        pass
+
+    class _FakeDataset:
+        def __init__(self, cols: dict[str, list[Any]]) -> None:
+            self.cols = cols
+            self.cast_calls: list[tuple[str, Any]] = []
+
+        @classmethod
+        def from_dict(cls, cols: dict[str, list[Any]]) -> "_FakeDataset":
+            return cls(cols)
+
+        def cast_column(self, col: str, feature: Any) -> "_FakeDataset":
+            self.cast_calls.append((col, feature))
+            return self
+
+    fake_datasets = types.SimpleNamespace(Dataset=_FakeDataset, Image=_FakeHFImage)
+    monkeypatch.setitem(sys.modules, "datasets", fake_datasets)
+
+    img = Image.new("RGB", (16, 16), color=(12, 34, 56))
+    mm_ex = MedicalExample(
+        id="mm1",
+        dataset="vqa_rad_train",
+        modality="multimodal",
+        question="Is this normal?",
+        answer="yes",
+        answer_type="yesno",
+        image=img,
+    )
+    txt_ex = MedicalExample(
+        id="tx1",
+        dataset="medqa_train",
+        modality="text",
+        question="Select treatment.",
+        answer="A",
+        answer_type="mcq",
+        choices={"A": "Drug A", "B": "Drug B"},
+    )
+
+    ds = build_grpo_dataset([mm_ex, txt_ex], include_confidence=True)
+    assert set(ds.cols.keys()) == {
+        "id",
+        "dataset",
+        "prompt",
+        "image",
+        "answer",
+        "answer_type",
+        "valid_choices",
+    }
+    assert ds.cols["valid_choices"] == [[], ["A", "B"]]
+    assert ds.cols["prompt"][0][1]["content"][0] == {"type": "image"}
+    assert ds.cols["image"][0] is img
+    assert ds.cols["image"][1] is None
+    assert len(ds.cast_calls) == 1
+    assert ds.cast_calls[0][0] == "image"
+    assert isinstance(ds.cast_calls[0][1], _FakeHFImage)

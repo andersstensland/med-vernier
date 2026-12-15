@@ -4,6 +4,7 @@ output_dir: outputs/sft_qwen3vl4b
 seed: 42
 load_in_4bit: true
 max_seq_length: 2048
+max_pixels: 589824
 finetune_vision_layers: true
 lora_r: 16
 lora_alpha: 16
@@ -23,6 +24,7 @@ contamination_check_datasets:
   - path_vqa_test
   - medqa_test
   - pubmedqa_test
+  - medxpertqa_mm_test
 
 per_device_train_batch_size: 2
 gradient_accumulation_steps: 8
@@ -34,3 +36,4 @@ lr_scheduler_type: cosine
 logging_steps: 10
 save_steps: 50
 save_total_limit: 2
+report_to: wandb

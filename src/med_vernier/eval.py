@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
+
+import yaml
 
 from .data import get_dataset_pins, load_benchmark
 from .metrics import mcnemar_exact_pvalue, summarize_predictions
@@ -22,29 +25,216 @@ from .schema import (
     write_jsonl,
 )
 
+DEFAULT_DATASETS = [
+    "vqa_rad_test",
+    "path_vqa_test",
+    "medxpertqa_mm_test",
+    "medqa_test",
+    "pubmedqa_test",
+]
+DEFAULT_MAX_PIXELS = 589824
+
+
+def configure_processor_for_eval(
+    processor: Any,
+    max_pixels: Optional[int] = None,
+) -> Any:
+    """Configure left-padding, pad token fallback, and image ``max_pixels``."""
+    tok = getattr(processor, "tokenizer", processor)
+    if tok is not None:
+        tok.padding_side = "left"
+        if getattr(tok, "pad_token", None) is None and getattr(tok, "eos_token", None) is not None:
+            tok.pad_token = tok.eos_token
+        if (
+            getattr(tok, "pad_token_id", None) is None
+            and getattr(tok, "eos_token_id", None) is not None
+        ):
+            tok.pad_token_id = tok.eos_token_id
+
+    if max_pixels is not None:
+        img_proc = getattr(processor, "image_processor", None)
+        if img_proc is not None:
+            img_proc.max_pixels = int(max_pixels)
+        if hasattr(processor, "max_pixels"):
+            processor.max_pixels = int(max_pixels)
+    return processor
+
+
+def load_eval_config(path: str | Path) -> dict[str, Any]:
+    """Load an evaluation YAML config (e.g. ``configs/base.yaml``)."""
+    with Path(path).open("r", encoding="utf-8") as fh:
+        data = yaml.safe_load(fh)
+    return dict(data) if isinstance(data, dict) else {}
+
+
+def _config_to_arg_defaults(cfg: dict[str, Any]) -> dict[str, Any]:
+    defaults: dict[str, Any] = {}
+    key_map = {
+        "arm": "arm",
+        "model_id": "model",
+        "model": "model",
+        "adapter_path": "adapter",
+        "adapter": "adapter",
+        "eval_datasets": "datasets",
+        "datasets": "datasets",
+        "limit": "limit",
+        "batch_size": "batch_size",
+        "max_new_tokens": "max_new_tokens",
+        "max_pixels": "max_pixels",
+        "temperature": "temperature",
+        "seed": "seed",
+        "perturb": "perturb",
+        "perturbation": "perturb",
+        "severity": "severity",
+        "output": "output",
+        "compare": "compare",
+        "backend": "backend",
+        "num_samples": "num_samples",
+        "resume": "resume",
+        "logprobs": "logprobs",
+    }
+    for cfg_key, arg_key in key_map.items():
+        if cfg_key in cfg and cfg[cfg_key] is not None:
+            defaults[arg_key] = cfg[cfg_key]
+    if "include_confidence" in cfg:
+        defaults["no_confidence"] = not bool(cfg["include_confidence"])
+    if "load_in_4bit" in cfg:
+        defaults["no_4bit"] = not bool(cfg["load_in_4bit"])
+    return defaults
+
+
+def build_eval_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Evaluate a medical VLM arm.")
+    parser.add_argument("--config", default=None)
+    parser.add_argument("--arm", default="base")
+    parser.add_argument("--model", default="Qwen/Qwen3-VL-4B-Instruct")
+    parser.add_argument("--adapter", default=None)
+    parser.add_argument("--backend", choices=["hf", "vllm"], default="hf")
+    parser.add_argument(
+        "--datasets",
+        nargs="+",
+        default=list(DEFAULT_DATASETS),
+    )
+    parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--max-new-tokens", type=int, default=384)
+    parser.add_argument("--max-pixels", type=int, default=DEFAULT_MAX_PIXELS)
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--num-samples", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--perturb", choices=PERTURBATIONS, default="none")
+    parser.add_argument("--severity", type=float, default=0.0)
+    parser.add_argument("--no-confidence", action="store_true")
+    parser.add_argument("--no-4bit", action="store_true")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--logprobs", action="store_true")
+    parser.add_argument("--output", default="results/baseline.json")
+    parser.add_argument("--compare", default=None)
+    return parser
+
+
+def parse_eval_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse eval CLI args with optional ``--config`` YAML defaults."""
+    pre_parser = argparse.ArgumentParser(add_help=False)
+    pre_parser.add_argument("--config", default=None)
+    pre_args, _ = pre_parser.parse_known_args(argv)
+
+    parser = build_eval_arg_parser()
+    if pre_args.config:
+        cfg = load_eval_config(pre_args.config)
+        parser.set_defaults(**_config_to_arg_defaults(cfg))
+    return parser.parse_args(argv)
+
+
+def append_jsonl(path: str | Path, rows: Iterable[dict[str, Any]]) -> None:
+    """Append JSONL records and flush immediately for crash-safe incremental eval."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("a", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        fh.flush()
+
+
+def load_completed_keys(
+    preds_path: str | Path,
+) -> tuple[list[PredictionRecord], set[tuple[str, str, int]]]:
+    """Load previously streamed prediction records and their ``(dataset, id, sample_idx)`` keys."""
+    path = Path(preds_path)
+    if not path.exists():
+        return [], set()
+    records: list[PredictionRecord] = []
+    keys: set[tuple[str, str, int]] = set()
+    for row in read_jsonl(path):
+        rec = PredictionRecord.from_dict(row)
+        key = (rec.dataset, rec.id, int(getattr(rec, "sample_idx", 0)))
+        if key not in keys:
+            keys.add(key)
+            records.append(rec)
+    return records, keys
+
+
+def _load_processor_with_fallback(
+    model_id: str,
+    adapter_path: Optional[str] = None,
+    max_pixels: Optional[int] = DEFAULT_MAX_PIXELS,
+) -> Any:
+    from transformers import AutoProcessor
+
+    processor = None
+    if adapter_path:
+        try:
+            processor = AutoProcessor.from_pretrained(adapter_path)
+        except Exception:
+            processor = None
+    if processor is None:
+        processor = AutoProcessor.from_pretrained(model_id)
+    return configure_processor_for_eval(processor, max_pixels=max_pixels)
+
 
 def _load_model_and_processor(
     model_id: str,
     adapter_path: Optional[str] = None,
     load_in_4bit: bool = True,
     max_seq_length: int = 2048,
+    max_pixels: Optional[int] = DEFAULT_MAX_PIXELS,
 ) -> tuple[Any, Any]:
     """Load Qwen3-VL / VLM with Unsloth FastVisionModel (falls back to HF Transformers)."""
     try:
         from unsloth import FastVisionModel
 
-        model, processor = FastVisionModel.from_pretrained(
-            model_name=adapter_path or model_id,
-            max_seq_length=max_seq_length,
-            load_in_4bit=load_in_4bit,
-        )
+        try:
+            model, processor = FastVisionModel.from_pretrained(
+                model_name=adapter_path or model_id,
+                max_seq_length=max_seq_length,
+                load_in_4bit=load_in_4bit,
+            )
+        except Exception:
+            if not adapter_path:
+                raise
+            from peft import PeftModel
+
+            model, processor = FastVisionModel.from_pretrained(
+                model_name=model_id,
+                max_seq_length=max_seq_length,
+                load_in_4bit=load_in_4bit,
+            )
+            model = PeftModel.from_pretrained(model, adapter_path)
+        if processor is None:
+            processor = _load_processor_with_fallback(
+                model_id=model_id, adapter_path=adapter_path, max_pixels=max_pixels
+            )
+        else:
+            configure_processor_for_eval(processor, max_pixels=max_pixels)
         FastVisionModel.for_inference(model)
         return model, processor
     except ImportError:
         import torch
-        from transformers import AutoModelForImageTextToText, AutoProcessor
+        from transformers import AutoModelForImageTextToText
 
-        processor = AutoProcessor.from_pretrained(model_id)
+        processor = _load_processor_with_fallback(
+            model_id=model_id, adapter_path=adapter_path, max_pixels=max_pixels
+        )
         model = AutoModelForImageTextToText.from_pretrained(
             model_id,
             torch_dtype=torch.bfloat16,
@@ -58,6 +248,102 @@ def _load_model_and_processor(
         return model, processor
 
 
+def _load_vllm_engine(
+    model_id: str,
+    adapter_path: Optional[str] = None,
+    max_seq_length: int = 2048,
+    max_pixels: Optional[int] = DEFAULT_MAX_PIXELS,
+) -> tuple[Any, Any, Any]:
+    """Lazily initialize a vLLM engine (with optional LoRA adapter) and HF processor."""
+    from vllm import LLM
+    from vllm.lora.request import LoRARequest
+
+    processor = _load_processor_with_fallback(
+        model_id=model_id, adapter_path=adapter_path, max_pixels=max_pixels
+    )
+    llm_kwargs: dict[str, Any] = {
+        "model": model_id,
+        "max_model_len": max_seq_length,
+        "trust_remote_code": True,
+    }
+    lora_request = None
+    if adapter_path:
+        llm_kwargs["enable_lora"] = True
+        lora_request = LoRARequest("eval_adapter", 1, str(adapter_path))
+    llm = LLM(**llm_kwargs)
+    return llm, processor, lora_request
+
+
+def _example_images(example: MedicalExample) -> list[Any]:
+    imgs = getattr(example, "images", None)
+    if imgs:
+        return [img for img in imgs if img is not None]
+    if example.image is not None:
+        return [example.image]
+    return []
+
+
+def _extract_answer_logprobs(
+    gen_ids: Any,
+    scores: tuple[Any, ...],
+    processor: Any,
+    example: MedicalExample,
+) -> Optional[dict[str, float]]:
+    """Extract log-probabilities for candidate answers at the token right after ``<answer>``."""
+    import torch
+
+    tok = getattr(processor, "tokenizer", processor)
+    if tok is None or not scores:
+        return None
+
+    ids = gen_ids.tolist() if hasattr(gen_ids, "tolist") else list(gen_ids)
+    decoded_prefix = ""
+    answer_pos: Optional[int] = None
+    for idx, tok_id in enumerate(ids):
+        piece = tok.decode([tok_id], skip_special_tokens=False)
+        decoded_prefix += piece
+        if "<answer>" in decoded_prefix:
+            answer_pos = idx + 1
+            break
+
+    if answer_pos is None or answer_pos >= len(scores):
+        return None
+
+    candidates = (
+        list(example.choices.keys())
+        if example.choices
+        else (["yes", "no"] if example.answer_type == "yesno" else [])
+    )
+    if not candidates:
+        return None
+
+    step_logits = scores[answer_pos]
+    log_probs = torch.log_softmax(step_logits.float(), dim=-1)
+    result: dict[str, float] = {}
+    for cand in candidates:
+        cand_ids = tok.encode(str(cand), add_special_tokens=False)
+        if cand_ids:
+            result[str(cand)] = round(float(log_probs[cand_ids[0]].item()), 6)
+    return result or None
+
+
+def _build_gen_kwargs(max_new_tokens: int, temperature: float) -> dict[str, Any]:
+    if temperature > 0.0:
+        return {
+            "max_new_tokens": max_new_tokens,
+            "do_sample": True,
+            "temperature": temperature,
+            "top_p": 0.9,
+        }
+    return {
+        "max_new_tokens": max_new_tokens,
+        "do_sample": False,
+        "temperature": None,
+        "top_p": None,
+        "top_k": None,
+    }
+
+
 def _generate_batch(
     model: Any,
     processor: Any,
@@ -65,13 +351,14 @@ def _generate_batch(
     include_confidence: bool,
     max_new_tokens: int,
     temperature: float,
-) -> list[str]:
+    capture_logprobs: bool = False,
+) -> list[str] | tuple[list[str], list[Optional[dict[str, float]]]]:
     """Generate completions for a homogeneous batch (multimodal or text)."""
     import torch
 
     texts: list[str] = []
     images: list[Any] = []
-    has_images = any(ex.image is not None for ex in examples)
+    has_images = any(bool(_example_images(ex)) for ex in examples)
 
     for ex in examples:
         msgs = build_messages(ex, include_confidence=include_confidence)
@@ -80,7 +367,8 @@ def _generate_batch(
         )
         texts.append(prompt_str)
         if has_images:
-            images.append(ex.image)
+            ex_imgs = _example_images(ex)
+            images.extend(ex_imgs)
 
     if has_images:
         inputs = processor(
@@ -96,20 +384,71 @@ def _generate_batch(
             return_tensors="pt",
         ).to(model.device)
 
-    gen_kwargs: dict[str, Any] = {
-        "max_new_tokens": max_new_tokens,
-        "do_sample": temperature > 0.0,
-    }
-    if temperature > 0.0:
-        gen_kwargs["temperature"] = temperature
-        gen_kwargs["top_p"] = 0.9
+    gen_kwargs = _build_gen_kwargs(max_new_tokens=max_new_tokens, temperature=temperature)
+    if capture_logprobs:
+        gen_kwargs["return_dict_in_generate"] = True
+        gen_kwargs["output_scores"] = True
 
     with torch.inference_mode():
-        output_ids = model.generate(**inputs, **gen_kwargs)
+        output = model.generate(**inputs, **gen_kwargs)
 
     prompt_len = inputs["input_ids"].shape[1]
-    new_tokens = output_ids[:, prompt_len:]
+    if capture_logprobs:
+        output_ids = output.sequences
+        new_tokens = output_ids[:, prompt_len:]
+        decoded = processor.batch_decode(new_tokens, skip_special_tokens=True)
+        scores = output.scores or ()
+        batch_logprobs: list[Optional[dict[str, float]]] = []
+        for batch_idx, ex in enumerate(examples):
+            per_item_scores = tuple(step_tensor[batch_idx] for step_tensor in scores)
+            batch_logprobs.append(
+                _extract_answer_logprobs(new_tokens[batch_idx], per_item_scores, processor, ex)
+            )
+        return decoded, batch_logprobs
+
+    new_tokens = output[:, prompt_len:]
     return processor.batch_decode(new_tokens, skip_special_tokens=True)
+
+
+def _generate_batch_vllm(
+    llm: Any,
+    processor: Any,
+    examples: list[MedicalExample],
+    include_confidence: bool,
+    max_new_tokens: int,
+    temperature: float,
+    lora_request: Any = None,
+    seed: Optional[int] = None,
+) -> list[str]:
+    from vllm import SamplingParams
+
+    vllm_inputs: list[dict[str, Any]] = []
+    for ex in examples:
+        msgs = build_messages(ex, include_confidence=include_confidence)
+        prompt_str = processor.apply_chat_template(
+            msgs, tokenize=False, add_generation_prompt=True
+        )
+        ex_imgs = _example_images(ex)
+        if ex_imgs:
+            mm_val: Any = ex_imgs[0] if len(ex_imgs) == 1 else ex_imgs
+            vllm_inputs.append({"prompt": prompt_str, "multi_modal_data": {"image": mm_val}})
+        else:
+            vllm_inputs.append({"prompt": prompt_str})
+
+    sp_kwargs: dict[str, Any] = {
+        "max_tokens": max_new_tokens,
+        "temperature": temperature,
+        "top_p": 0.9 if temperature > 0.0 else 1.0,
+    }
+    if seed is not None:
+        sp_kwargs["seed"] = seed
+    sampling_params = SamplingParams(**sp_kwargs)
+
+    gen_kwargs: dict[str, Any] = {}
+    if lora_request is not None:
+        gen_kwargs["lora_request"] = lora_request
+    outputs = llm.generate(vllm_inputs, sampling_params, **gen_kwargs)
+    return [out.outputs[0].text if out.outputs else "" for out in outputs]
 
 
 def evaluate_examples(
@@ -123,6 +462,12 @@ def evaluate_examples(
     perturbation: str = "none",
     severity: float = 0.0,
     seed: int = 42,
+    num_samples: int = 1,
+    backend: str = "hf",
+    lora_request: Any = None,
+    capture_logprobs: bool = False,
+    completed_keys: Optional[set[tuple[str, str, int]]] = None,
+    stream_path: Optional[Path] = None,
 ) -> list[PredictionRecord]:
     """Run batched inference and deterministic grading over a list of examples."""
     perturbed = [
@@ -130,28 +475,60 @@ def evaluate_examples(
         for ex in examples
     ]
     records: list[PredictionRecord] = []
+    done_keys = completed_keys if completed_keys is not None else set()
 
-    for start in range(0, len(perturbed), batch_size):
-        batch = perturbed[start : start + batch_size]
-        raw_outputs = _generate_batch(
-            model=model,
-            processor=processor,
-            examples=batch,
-            include_confidence=include_confidence,
-            max_new_tokens=max_new_tokens,
-            temperature=temperature,
-        )
-        for ex, raw in zip(batch, raw_outputs):
-            valid_choices = list(ex.choices.keys()) if ex.choices else None
-            parsed = parse_response(
-                raw,
-                answer_type=ex.answer_type,
-                valid_choices=valid_choices,
-                require_confidence=include_confidence,
-            )
-            correct = is_correct(parsed.answer, ex.answer, ex.answer_type)
-            records.append(
-                PredictionRecord(
+    for sample_idx in range(max(1, int(num_samples))):
+        pending = [
+            ex for ex in perturbed if (ex.dataset, ex.id, sample_idx) not in done_keys
+        ]
+        for start in range(0, len(pending), batch_size):
+            batch = pending[start : start + batch_size]
+            batch_logprobs: list[Optional[dict[str, float]]] = [None] * len(batch)
+
+            if backend == "vllm":
+                raw_outputs = _generate_batch_vllm(
+                    llm=model,
+                    processor=processor,
+                    examples=batch,
+                    include_confidence=include_confidence,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    lora_request=lora_request,
+                    seed=seed + sample_idx,
+                )
+            elif capture_logprobs:
+                gen_result = _generate_batch(
+                    model=model,
+                    processor=processor,
+                    examples=batch,
+                    include_confidence=include_confidence,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    capture_logprobs=True,
+                )
+                raw_outputs, batch_logprobs = gen_result  # type: ignore[misc]
+            else:
+                raw_outputs = _generate_batch(
+                    model=model,
+                    processor=processor,
+                    examples=batch,
+                    include_confidence=include_confidence,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    capture_logprobs=False,
+                )  # type: ignore[assignment]
+
+            batch_records: list[PredictionRecord] = []
+            for ex, raw, logprobs in zip(batch, raw_outputs, batch_logprobs):
+                valid_choices = list(ex.choices.keys()) if ex.choices else None
+                parsed = parse_response(
+                    raw,
+                    answer_type=ex.answer_type,
+                    valid_choices=valid_choices,
+                    require_confidence=include_confidence,
+                )
+                correct = is_correct(parsed.answer, ex.answer, ex.answer_type)
+                rec = PredictionRecord(
                     id=ex.id,
                     dataset=ex.dataset,
                     gold_answer=ex.answer,
@@ -163,8 +540,15 @@ def evaluate_examples(
                     format_ok=parsed.format_ok,
                     perturbation=perturbation,
                     severity=severity,
+                    answer_logprobs=logprobs,
+                    sample_idx=sample_idx,
                 )
-            )
+                batch_records.append(rec)
+                done_keys.add((ex.dataset, ex.id, sample_idx))
+
+            if stream_path is not None and batch_records:
+                append_jsonl(stream_path, [r.to_dict() for r in batch_records])
+            records.extend(batch_records)
     return records
 
 
@@ -182,11 +566,13 @@ def _print_comparison(
     if base_preds_path.exists():
         for row in read_jsonl(base_preds_path):
             rec = PredictionRecord.from_dict(row)
-            base_by_ds.setdefault(rec.dataset, {})[rec.id] = rec.correct
+            if int(getattr(rec, "sample_idx", 0)) == 0:
+                base_by_ds.setdefault(rec.dataset, {})[rec.id] = rec.correct
 
     cur_by_ds: dict[str, dict[str, bool]] = {}
     for rec in current_records:
-        cur_by_ds.setdefault(rec.dataset, {})[rec.id] = rec.correct
+        if int(getattr(rec, "sample_idx", 0)) == 0:
+            cur_by_ds.setdefault(rec.dataset, {})[rec.id] = rec.correct
 
     print("\n=== Comparison vs. Baseline ===")
     for ds, stats in current_summary["datasets"].items():
@@ -211,39 +597,47 @@ def _print_comparison(
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Evaluate a medical VLM arm.")
-    parser.add_argument("--arm", default="base")
-    parser.add_argument("--model", default="Qwen/Qwen3-VL-4B-Instruct")
-    parser.add_argument("--adapter", default=None)
-    parser.add_argument(
-        "--datasets",
-        nargs="+",
-        default=["vqa_rad_test", "path_vqa_test", "medqa_test", "pubmedqa_test"],
-    )
-    parser.add_argument("--limit", type=int, default=None)
-    parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--max-new-tokens", type=int, default=384)
-    parser.add_argument("--temperature", type=float, default=0.0)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--perturb", choices=PERTURBATIONS, default="none")
-    parser.add_argument("--severity", type=float, default=0.0)
-    parser.add_argument("--no-confidence", action="store_true")
-    parser.add_argument("--no-4bit", action="store_true")
-    parser.add_argument("--output", default="results/baseline.json")
-    parser.add_argument("--compare", default=None)
-    args = parser.parse_args(argv)
+    args = parse_eval_args(argv)
 
-    model, processor = _load_model_and_processor(
-        model_id=args.model,
-        adapter_path=args.adapter,
-        load_in_4bit=not args.no_4bit,
-    )
+    out_path = Path(args.output)
+    preds_path = out_path.with_name(f"{out_path.stem}_predictions.jsonl")
+
+    existing_records: list[PredictionRecord] = []
+    completed_keys: set[tuple[str, str, int]] = set()
+    if args.resume:
+        existing_records, completed_keys = load_completed_keys(preds_path)
+        if existing_records:
+            print(
+                f"Resume enabled: loaded {len(existing_records)} completed predictions "
+                f"from {preds_path}"
+            )
+    elif preds_path.exists():
+        preds_path.unlink()
+
+    lora_request = None
+    if args.backend == "vllm":
+        model, processor, lora_request = _load_vllm_engine(
+            model_id=args.model,
+            adapter_path=args.adapter,
+            max_pixels=args.max_pixels,
+        )
+    else:
+        model, processor = _load_model_and_processor(
+            model_id=args.model,
+            adapter_path=args.adapter,
+            load_in_4bit=not args.no_4bit,
+            max_pixels=args.max_pixels,
+        )
+
+    existing_by_ds: dict[str, list[PredictionRecord]] = {}
+    for rec in existing_records:
+        existing_by_ds.setdefault(rec.dataset, []).append(rec)
 
     all_records: list[PredictionRecord] = []
     per_dataset: dict[str, Any] = {}
     for ds_name in args.datasets:
         examples = load_benchmark(ds_name, limit=args.limit, seed=args.seed)
-        recs = evaluate_examples(
+        new_recs = evaluate_examples(
             model=model,
             processor=processor,
             examples=examples,
@@ -254,14 +648,23 @@ def main(argv: list[str] | None = None) -> None:
             perturbation=args.perturb,
             severity=args.severity,
             seed=args.seed,
+            num_samples=args.num_samples,
+            backend=args.backend,
+            lora_request=lora_request,
+            capture_logprobs=args.logprobs,
+            completed_keys=completed_keys,
+            stream_path=preds_path,
         )
-        per_dataset[ds_name] = summarize_predictions(recs, seed=args.seed)
-        all_records.extend(recs)
+        ds_recs = existing_by_ds.get(ds_name, []) + new_recs
+        per_dataset[ds_name] = summarize_predictions(ds_recs, seed=args.seed)
+        all_records.extend(ds_recs)
         s = per_dataset[ds_name]
         print(
             f"[{ds_name}] n={s['n']} acc={s['accuracy']*100:.1f}% "
             f"parse={s['parse_rate']*100:.1f}% ece={s['ece']} brier={s['brier']}"
         )
+
+    from .metrics import macro_summarize
 
     metadata = RunMetadata(
         arm=args.arm,
@@ -278,12 +681,12 @@ def main(argv: list[str] | None = None) -> None:
         "metadata": metadata.to_dict(),
         "datasets": per_dataset,
         "overall": summarize_predictions(all_records, seed=args.seed),
+        "macro": macro_summarize(per_dataset),
     }
 
-    out_path = Path(args.output)
-    preds_path = out_path.with_name(f"{out_path.stem}_predictions.jsonl")
     write_json(out_path, summary)
-    write_jsonl(preds_path, [r.to_dict() for r in all_records])
+    if not preds_path.exists():
+        write_jsonl(preds_path, [r.to_dict() for r in all_records])
     print(f"Saved summary -> {out_path} and predictions -> {preds_path}")
 
     if args.compare:

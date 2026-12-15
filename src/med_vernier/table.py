@@ -6,8 +6,17 @@ import argparse
 from pathlib import Path
 from typing import Any, Optional
 
-from .metrics import mcnemar_exact_pvalue
+from .metrics import holm_bonferroni, mcnemar_exact_pvalue
 from .schema import PredictionRecord, read_json, read_jsonl
+
+
+def discover_summary_files(results_dir: Path) -> list[Path]:
+    """Glob evaluation summary JSONs while excluding smoke_*.json and *_report.json."""
+    return sorted(
+        p
+        for p in results_dir.glob("*.json")
+        if not p.name.startswith("smoke_") and not p.name.endswith("_report.json")
+    )
 
 
 def _fmt_pct(val: Optional[float]) -> str:
@@ -87,20 +96,38 @@ def build_comparison_rows(
         label = arm_name if perturb == "none" else f"{arm_name} ({perturb}@{severity:.2f})"
 
         arm_preds = path.with_name(f"{path.stem}_predictions.jsonl")
-        pvals = (
+        raw_pvals = (
             _paired_pvalues(base_preds, arm_preds)
             if baseline_file and path.resolve() != baseline_file.resolve()
             else {}
         )
+        adj_pvals = holm_bonferroni(raw_pvals)
 
         row: dict[str, Any] = {
             "arm": label,
             "datasets": data["datasets"],
             "overall": data.get("overall", {}),
-            "pvalues": pvals,
+            "macro": data.get("macro", {}),
+            "raw_pvalues": raw_pvals,
+            "pvalues": adj_pvals,
         }
         rows.append(row)
     return dataset_names, rows
+
+
+def _pick_metric(row: dict[str, Any], key: str, fallback_key: Optional[str] = None) -> Optional[float]:
+    macro = row.get("macro") or {}
+    overall = row.get("overall") or {}
+    if macro.get(key) is not None:
+        return float(macro[key])
+    if overall.get(key) is not None:
+        return float(overall[key])
+    if fallback_key is not None:
+        if macro.get(fallback_key) is not None:
+            return float(macro[fallback_key])
+        if overall.get(fallback_key) is not None:
+            return float(overall[fallback_key])
+    return None
 
 
 def render_markdown_table(
@@ -109,7 +136,7 @@ def render_markdown_table(
     headers = (
         ["Arm"]
         + [f"{ds} Acc" for ds in dataset_names]
-        + ["Overall Acc", "ECE ↓", "Brier ↓", "AUROC ↑", "Sel@80% ↑"]
+        + ["Macro Acc", "AdaECE ↓", "Brier ↓", "AUROC ↑", "AURC ↓"]
     )
     lines = [
         "| " + " | ".join(headers) + " |",
@@ -129,19 +156,20 @@ def render_markdown_table(
                 elif pval is not None and pval < 0.05:
                     acc_str += "*"
                 cells.append(acc_str)
-        ov = row["overall"]
         cells.extend(
             [
-                _fmt_pct(ov.get("accuracy")),
-                _fmt_float(ov.get("ece")),
-                _fmt_float(ov.get("brier")),
-                _fmt_float(ov.get("auroc")),
-                _fmt_pct(ov.get("selective_acc_80")),
+                _fmt_pct(_pick_metric(row, "accuracy")),
+                _fmt_float(_pick_metric(row, "ada_ece", fallback_key="ece")),
+                _fmt_float(_pick_metric(row, "brier")),
+                _fmt_float(_pick_metric(row, "auroc")),
+                _fmt_float(_pick_metric(row, "aurc")),
             ]
         )
         lines.append("| " + " | ".join(cells) + " |")
     lines.append("")
-    lines.append("*McNemar exact test vs. baseline: `*` p < 0.05, `**` p < 0.01.*")
+    lines.append(
+        "*McNemar exact test vs. baseline (Holm-Bonferroni adjusted across datasets): `*` p < 0.05, `**` p < 0.01.*"
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -153,7 +181,7 @@ def render_latex_table(
     header = (
         "Arm & "
         + " & ".join(escaped_ds)
-        + r" & Overall & ECE $\downarrow$ & Brier $\downarrow$ & AUROC $\uparrow$ & Sel@80\% $\uparrow$ \\"
+        + r" & Macro Acc & AdaECE $\downarrow$ & Brier $\downarrow$ & AUROC $\uparrow$ & AURC $\downarrow$ \\"
     )
     body_lines: list[str] = []
     for row in rows:
@@ -171,14 +199,13 @@ def render_latex_table(
                 elif pval is not None and pval < 0.05:
                     acc += r"$^{*}$"
                 cells.append(acc)
-        ov = row["overall"]
         cells.extend(
             [
-                _fmt_pct(ov.get("accuracy")).replace("%", r"\%"),
-                _fmt_float(ov.get("ece")),
-                _fmt_float(ov.get("brier")),
-                _fmt_float(ov.get("auroc")),
-                _fmt_pct(ov.get("selective_acc_80")).replace("%", r"\%"),
+                _fmt_pct(_pick_metric(row, "accuracy")).replace("%", r"\%"),
+                _fmt_float(_pick_metric(row, "ada_ece", fallback_key="ece")),
+                _fmt_float(_pick_metric(row, "brier")),
+                _fmt_float(_pick_metric(row, "auroc")),
+                _fmt_float(_pick_metric(row, "aurc")),
             ]
         )
         body_lines.append(" & ".join(cells) + r" \\")
@@ -195,7 +222,7 @@ def render_latex_table(
             *body_lines,
             r"\bottomrule",
             r"\end{tabular}",
-            r"\caption{Multimodal medical VQA accuracy and calibration across post-training arms. $^{*}p<0.05$, $^{**}p<0.01$ (exact McNemar test vs. baseline).}",
+            r"\caption{Multimodal medical VQA accuracy and calibration across post-training arms. $^{*}p<0.05$, $^{**}p<0.01$ (Holm-Bonferroni adjusted exact McNemar test vs. baseline).}",
             r"\label{tab:main-results}",
             r"\end{table}",
             "",
@@ -214,9 +241,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     results_dir = Path(args.results_dir)
-    summary_files = [
-        p for p in results_dir.glob("*.json") if not p.name.endswith("_report.json")
-    ]
+    summary_files = discover_summary_files(results_dir)
     baseline_path = Path(args.baseline) if args.baseline else None
     if baseline_path and not baseline_path.exists():
         baseline_path = None

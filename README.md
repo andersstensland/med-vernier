@@ -52,21 +52,6 @@ All evaluations run locally via batched GPU inference with deterministic parsing
 
 ---
 
-## Compute Budget (Single L4 24 GB GPU)
-
-All training configs use 4-bit QLoRA ($r = 16$) with Unsloth `FastVisionModel` and vLLM rollout acceleration, fitting comfortably on a single 24 GB NVIDIA L4 GPU:
-
-| Stage | Est. Wall-Clock (1× L4) |
-|---|---|
-| Local unit tests, contamination checks, table generation | CPU only |
-| Arm 0: Baseline evaluation | ~30 min |
-| Arm 1: LoRA SFT + evaluation | ~1.0 hr |
-| Arm 2: Binary GRPO (400 steps, $G=4$) + evaluation | ~3.5 hr |
-| Arm 3: Brier-GRPO (400 steps, $G=4$) + evaluation | ~3.5 hr |
-| Arm 4 (optional): Frontier Brier-GRPO (300 steps, $G=4$) + evaluation | ~2.5 hr |
-
----
-
 ## Quickstart
 
 ### 1. Local CPU Verification
