@@ -7,6 +7,7 @@ CPU-only unit tests run without them.
 from __future__ import annotations
 
 import hashlib
+import os
 import random
 import re
 import zipfile
@@ -433,12 +434,19 @@ def _extract_pmcvqa_choices_and_answer(
     return choices, upper
 
 
+def resolve_cache_dir(cache_dir: Optional[str | Path] = None) -> Path:
+    """Resolve dataset extraction cache dir from explicit arg or MED_VERNIER_CACHE_DIR."""
+    if cache_dir is not None:
+        return Path(cache_dir)
+    return Path(os.environ.get("MED_VERNIER_CACHE_DIR", "data/cache"))
+
+
 def load_benchmark(
     name: str,
     limit: Optional[int] = None,
     seed: int = 42,
     closed_only: bool = True,
-    cache_dir: str | Path = "data/cache",
+    cache_dir: Optional[str | Path] = None,
 ) -> list[MedicalExample]:
     """Load a registered medical dataset into unified MedicalExample records."""
     if name not in DATASET_REGISTRY:
@@ -448,7 +456,7 @@ def load_benchmark(
     from datasets import load_dataset
 
     spec = DATASET_REGISTRY[name]
-    cache_path = Path(cache_dir)
+    cache_path = resolve_cache_dir(cache_dir)
 
     medxpert_dir: Optional[Path] = None
     slake_dir: Optional[Path] = None

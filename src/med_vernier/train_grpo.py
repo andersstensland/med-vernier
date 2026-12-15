@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import inspect
 import os
 import shutil
@@ -290,7 +291,8 @@ def main(argv: list[str] | None = None) -> None:
                 load_in_4bit=False,
             )
             base_m.save_pretrained_merged(str(target_dir), base_p, save_method="merged_16bit")
-            del base_m
+            del base_m, base_p
+            gc.collect()
             torch.cuda.empty_cache()
 
         _merge_init_adapter_atomically(merged_dir, init_adapter, _do_init_merge)

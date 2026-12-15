@@ -609,3 +609,26 @@ def test_merge_init_adapter_atomically_marker_and_remerge(tmp_path: Path) -> Non
     _merge_init_adapter_atomically(merged_dir, init_b, _fake_save("b2"))
     assert calls == ["a1", "b1", "b2"]
     assert (merged_dir / "weights.bin").read_text(encoding="utf-8") == "b2"
+
+
+def test_eval_max_model_len_default_and_override() -> None:
+    from med_vernier.eval import _build_vllm_kwargs
+
+    default_args = parse_eval_args([])
+    assert default_args.max_model_len == 4096
+    kwargs = _build_vllm_kwargs(model_id="Qwen/Qwen3-VL-4B-Instruct")
+    assert kwargs["max_model_len"] == 4096
+
+    override_args = parse_eval_args(["--max-model-len", "8192"])
+    assert override_args.max_model_len == 8192
+
+
+def test_resolve_cache_dir_uses_env_and_explicit_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    from med_vernier.data import resolve_cache_dir
+
+    monkeypatch.delenv("MED_VERNIER_CACHE_DIR", raising=False)
+    assert resolve_cache_dir() == Path("data/cache")
+
+    monkeypatch.setenv("MED_VERNIER_CACHE_DIR", "/content/drive/MyDrive/med-vernier/data/extracted_cache")
+    assert resolve_cache_dir() == Path("/content/drive/MyDrive/med-vernier/data/extracted_cache")
+    assert resolve_cache_dir("/tmp/custom_cache") == Path("/tmp/custom_cache")

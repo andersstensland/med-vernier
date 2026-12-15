@@ -104,6 +104,8 @@ def _config_to_arg_defaults(cfg: dict[str, Any]) -> dict[str, Any]:
         "batch_size": "batch_size",
         "max_new_tokens": "max_new_tokens",
         "max_pixels": "max_pixels",
+        "max_model_len": "max_model_len",
+        "max_seq_length": "max_model_len",
         "temperature": "temperature",
         "seed": "seed",
         "perturb": "perturb",
@@ -142,6 +144,7 @@ def build_eval_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--max-new-tokens", type=int, default=384)
     parser.add_argument("--max-pixels", type=int, default=DEFAULT_MAX_PIXELS)
+    parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--num-samples", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
@@ -219,7 +222,7 @@ def _load_model_and_processor(
     model_id: str,
     adapter_path: Optional[str] = None,
     load_in_4bit: bool = True,
-    max_seq_length: int = 2048,
+    max_seq_length: int = 4096,
     max_pixels: Optional[int] = DEFAULT_MAX_PIXELS,
 ) -> tuple[Any, Any]:
     """Load Qwen3-VL / VLM with Unsloth FastVisionModel (falls back to HF Transformers)."""
@@ -399,7 +402,7 @@ def validate_adapter_base_model(
 def _build_vllm_kwargs(
     model_id: str,
     adapter_path: Optional[str] = None,
-    max_seq_length: int = 2048,
+    max_seq_length: int = 4096,
     max_pixels: Optional[int] = DEFAULT_MAX_PIXELS,
     max_images_per_prompt: int = 8,
 ) -> dict[str, Any]:
@@ -429,7 +432,7 @@ def _build_vllm_kwargs(
 def _load_vllm_engine(
     model_id: str,
     adapter_path: Optional[str] = None,
-    max_seq_length: int = 2048,
+    max_seq_length: int = 4096,
     max_pixels: Optional[int] = DEFAULT_MAX_PIXELS,
 ) -> tuple[Any, Any, Any]:
     """Lazily initialize a vLLM engine (with optional LoRA adapter) and HF processor."""
@@ -812,6 +815,7 @@ def main(argv: list[str] | None = None) -> None:
         model, processor, lora_request = _load_vllm_engine(
             model_id=args.model,
             adapter_path=args.adapter,
+            max_seq_length=args.max_model_len,
             max_pixels=args.max_pixels,
         )
     else:
@@ -819,6 +823,7 @@ def main(argv: list[str] | None = None) -> None:
             model_id=args.model,
             adapter_path=args.adapter,
             load_in_4bit=not args.no_4bit,
+            max_seq_length=args.max_model_len,
             max_pixels=args.max_pixels,
         )
 
