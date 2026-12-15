@@ -1,0 +1,41 @@
+arm: grpo_binary
+model_id: Qwen/Qwen3-VL-4B-Instruct
+output_dir: outputs/grpo_binary_qwen3vl4b
+seed: 42
+load_in_4bit: true
+fast_inference: true
+gpu_memory_utilization: 0.55
+max_seq_length: 2048
+finetune_vision_layers: true
+lora_r: 16
+lora_alpha: 16
+lora_dropout: 0.0
+
+reward_mode: binary
+format_weight: 0.2
+
+train_datasets:
+  - name: vqa_rad_train
+    closed_only: true
+    limit: null
+  - name: path_vqa_train
+    closed_only: true
+    limit: 3000
+
+contamination_check_datasets:
+  - vqa_rad_test
+  - path_vqa_test
+  - medqa_test
+  - pubmedqa_test
+
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 4
+num_generations: 4
+max_prompt_length: 1024
+max_completion_length: 384
+learning_rate: 5.0e-6
+kl_beta: 0.04
+max_steps: 400
+logging_steps: 5
+save_steps: 50
+save_total_limit: 2

@@ -1,0 +1,15 @@
+arm: base
+model_id: Qwen/Qwen3-VL-4B-Instruct
+load_in_4bit: true
+seed: 42
+eval_datasets:
+  - vqa_rad_test
+  - path_vqa_test
+  - medqa_test
+  - pubmedqa_test
+  - medxpertqa_mm_test
+batch_size: 8
+max_new_tokens: 384
+temperature: 0.0
+include_confidence: true
+output: results/baseline.json

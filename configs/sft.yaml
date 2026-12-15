@@ -1,0 +1,36 @@
+arm: sft
+model_id: Qwen/Qwen3-VL-4B-Instruct
+output_dir: outputs/sft_qwen3vl4b
+seed: 42
+load_in_4bit: true
+max_seq_length: 2048
+finetune_vision_layers: true
+lora_r: 16
+lora_alpha: 16
+lora_dropout: 0.0
+include_confidence: true
+
+train_datasets:
+  - name: vqa_rad_train
+    closed_only: true
+    limit: null
+  - name: path_vqa_train
+    closed_only: true
+    limit: 3000
+
+contamination_check_datasets:
+  - vqa_rad_test
+  - path_vqa_test
+  - medqa_test
+  - pubmedqa_test
+
+per_device_train_batch_size: 2
+gradient_accumulation_steps: 8
+learning_rate: 2.0e-4
+num_train_epochs: 2.0
+max_steps: -1
+warmup_ratio: 0.05
+lr_scheduler_type: cosine
+logging_steps: 10
+save_steps: 50
+save_total_limit: 2
