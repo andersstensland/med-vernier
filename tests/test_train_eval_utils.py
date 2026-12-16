@@ -852,3 +852,48 @@ def test_eval_main_excludes_contaminated_ids_and_uses_data_seed(tmp_path: Path) 
 
     assert seen_data_seeds == [42]
     assert seen_eval_ids == ["keep_me"]
+
+
+def test_resolve_grpo_batch_settings_aligns_g8_and_rejects_invalid() -> None:
+    from med_vernier.train_grpo import _resolve_grpo_batch_settings
+
+    yaml_cfg = {
+        "per_device_train_batch_size": 1,
+        "gradient_accumulation_steps": 4,
+        "num_generations": 4,
+        "generation_batch_size": 4,
+    }
+    # Default L4 G=4 stays (1, 4, 4, 4)
+    assert _resolve_grpo_batch_settings(yaml_cfg) == (1, 4, 4, 4)
+
+    # Raising --num-generations 8 auto-aligns generation_batch_size=8 and grad_accum=8
+    assert _resolve_grpo_batch_settings(yaml_cfg, cli_num_generations=8) == (1, 8, 8, 8)
+
+    # Explicit A100 G=8 with bs=1, grad_accum=8 passes
+    assert _resolve_grpo_batch_settings(
+        yaml_cfg,
+        cli_num_generations=8,
+        cli_generation_batch_size=8,
+        cli_grad_accum=8,
+    ) == (1, 8, 8, 8)
+
+    # Explicit bs=2, grad_accum=4, G=8 -> 2*4=8 passes
+    assert _resolve_grpo_batch_settings(
+        yaml_cfg,
+        cli_num_generations=8,
+        cli_generation_batch_size=8,
+        cli_per_device_bs=2,
+        cli_grad_accum=4,
+    ) == (2, 4, 8, 8)
+
+    # Explicitly misaligned grad_accum=4 with bs=1 and G=8 is rejected
+    with pytest.raises(ValueError, match="multiple of num_generations"):
+        _resolve_grpo_batch_settings(
+            yaml_cfg, cli_num_generations=8, cli_grad_accum=4
+        )
+
+    # Non-divisible generation_batch_size is rejected
+    with pytest.raises(ValueError, match="divisible by num_generations"):
+        _resolve_grpo_batch_settings(
+            yaml_cfg, cli_num_generations=8, cli_generation_batch_size=12
+        )

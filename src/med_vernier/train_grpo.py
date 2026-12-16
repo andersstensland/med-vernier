@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import gc
 import inspect
+import math
 import os
 import shutil
 from pathlib import Path
@@ -18,7 +19,7 @@ from .callbacks import (
     resolve_resume_checkpoint,
     sync_final_adapter,
 )
-from .contamination import filter_contaminated
+from .contamination import filter_contaminated, load_excluded_ids
 from .data import load_benchmark
 from .eval import adapter_targets_vision_layers, apply_max_pixels
 from .rewards import make_reward_funcs
@@ -150,6 +151,71 @@ def _merge_init_adapter_atomically(
     return merged_dir
 
 
+def _resolve_grpo_batch_settings(
+    cfg: dict[str, Any],
+    cli_num_generations: Optional[int] = None,
+    cli_generation_batch_size: Optional[int] = None,
+    cli_per_device_bs: Optional[int] = None,
+    cli_grad_accum: Optional[int] = None,
+) -> tuple[int, int, int, int]:
+    """Resolve and validate ``(per_device_bs, grad_accum, num_generations, generation_batch_size)``.
+
+    Ensures ``generation_batch_size`` is a positive multiple of ``num_generations`` and
+    auto-scales ``gradient_accumulation_steps`` (when not explicitly overridden on CLI) so
+    ``per_device_train_batch_size * gradient_accumulation_steps >= generation_batch_size``
+    and is divisible cleanly across full generation groups.
+    """
+    per_device_bs = (
+        int(cli_per_device_bs)
+        if cli_per_device_bs is not None
+        else int(cfg.get("per_device_train_batch_size", 1))
+    )
+    num_generations = (
+        int(cli_num_generations)
+        if cli_num_generations is not None
+        else int(cfg.get("num_generations", 4))
+    )
+    if cli_generation_batch_size is not None:
+        generation_batch_size = int(cli_generation_batch_size)
+    elif cli_num_generations is not None:
+        generation_batch_size = num_generations
+    else:
+        generation_batch_size = int(cfg.get("generation_batch_size", num_generations))
+
+    if per_device_bs <= 0 or num_generations <= 0 or generation_batch_size <= 0:
+        raise ValueError(
+            "GRPO batch sizes and num_generations must be positive integers."
+        )
+    if generation_batch_size % num_generations != 0:
+        raise ValueError(
+            f"generation_batch_size ({generation_batch_size}) must be divisible by "
+            f"num_generations ({num_generations})."
+        )
+    if generation_batch_size % per_device_bs != 0:
+        raise ValueError(
+            f"generation_batch_size ({generation_batch_size}) must be divisible by "
+            f"per_device_train_batch_size ({per_device_bs})."
+        )
+
+    grad_accum = (
+        int(cli_grad_accum)
+        if cli_grad_accum is not None
+        else int(cfg.get("gradient_accumulation_steps", 4))
+    )
+    if cli_grad_accum is None and (per_device_bs * grad_accum) < generation_batch_size:
+        grad_accum = math.ceil(generation_batch_size / per_device_bs)
+
+    if grad_accum <= 0:
+        raise ValueError(f"gradient_accumulation_steps must be positive, got {grad_accum}")
+    if (per_device_bs * grad_accum) % num_generations != 0:
+        raise ValueError(
+            f"per_device_train_batch_size * gradient_accumulation_steps "
+            f"({per_device_bs} * {grad_accum} = {per_device_bs * grad_accum}) must be "
+            f"a multiple of num_generations ({num_generations}) so optimizer steps align with full groups."
+        )
+    return per_device_bs, grad_accum, num_generations, generation_batch_size
+
+
 def _build_grpo_config(grpo_config_cls: Any, grpo_kwargs: dict[str, Any]) -> Any:
     """Instantiate ``GRPOConfig``, dropping ``max_prompt_length`` if removed (TRL >= 0.28.0)."""
     filtered = dict(grpo_kwargs)
@@ -179,9 +245,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--init-adapter", default=None)
     parser.add_argument("--resume-from-checkpoint", default=None)
     parser.add_argument("--max-steps", type=int, default=None)
+    parser.add_argument("--per-device-train-batch-size", type=int, default=None)
+    parser.add_argument("--gradient-accumulation-steps", type=int, default=None)
     parser.add_argument("--num-generations", type=int, default=None)
     parser.add_argument("--generation-batch-size", type=int, default=None)
     parser.add_argument("--gpu-memory-utilization", type=float, default=None)
+    parser.add_argument("--contamination-report", default=None)
     parser.add_argument("--scale-rewards", default=None)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--data-seed", type=int, default=None)
@@ -209,19 +278,17 @@ def main(argv: list[str] | None = None) -> None:
     report_to = resolve_report_to(args.report_to, cfg)
     max_steps = args.max_steps if args.max_steps is not None else int(cfg.get("max_steps", 400))
     save_total_limit = int(cfg.get("save_total_limit", 2))
-    num_generations = (
-        args.num_generations
-        if args.num_generations is not None
-        else int(cfg.get("num_generations", 4))
-    )
-    generation_batch_size = (
-        args.generation_batch_size
-        if args.generation_batch_size is not None
-        else (
-            num_generations
-            if args.num_generations is not None
-            else int(cfg.get("generation_batch_size", num_generations))
-        )
+    (
+        per_device_train_batch_size,
+        gradient_accumulation_steps,
+        num_generations,
+        generation_batch_size,
+    ) = _resolve_grpo_batch_settings(
+        cfg,
+        cli_num_generations=args.num_generations,
+        cli_generation_batch_size=args.generation_batch_size,
+        cli_per_device_bs=args.per_device_train_batch_size,
+        cli_grad_accum=args.gradient_accumulation_steps,
     )
     gpu_memory_utilization = (
         args.gpu_memory_utilization
@@ -246,9 +313,12 @@ def main(argv: list[str] | None = None) -> None:
             "data_seed": data_seed,
             "report_to": report_to,
             "max_steps": max_steps,
+            "per_device_train_batch_size": per_device_train_batch_size,
+            "gradient_accumulation_steps": gradient_accumulation_steps,
             "num_generations": num_generations,
             "generation_batch_size": generation_batch_size,
             "gpu_memory_utilization": gpu_memory_utilization,
+            "contamination_report": str(args.contamination_report) if args.contamination_report else None,
             "include_confidence": include_confidence,
             "scale_rewards": scale_rewards,
         }
@@ -267,18 +337,31 @@ def main(argv: list[str] | None = None) -> None:
             )
         )
 
-    eval_examples = []
-    for eval_name in cfg.get("contamination_check_datasets", []):
-        eval_examples.extend(load_benchmark(eval_name, seed=data_seed))
-
-    if eval_examples:
-        train_examples, contam_report = filter_contaminated(
-            train_examples, eval_examples, ngram_n=13
+    if args.contamination_report:
+        excluded_ids = load_excluded_ids(args.contamination_report)
+        before_c = len(train_examples)
+        train_examples = [ex for ex in train_examples if str(ex.id) not in excluded_ids]
+        print(
+            f"Contamination filter (from {args.contamination_report}): "
+            f"kept {len(train_examples)}/{before_c} (removed {before_c - len(train_examples)})"
         )
-        contam_path = Path(output_dir) / "contamination_report.json"
-        write_json(contam_path, contam_report)
+        contam_dst = Path(output_dir) / "contamination_report.json"
+        atomic_copy_file(Path(args.contamination_report), contam_dst)
         if sync_dir is not None:
-            atomic_copy_file(contam_path, Path(sync_dir) / "contamination_report.json")
+            atomic_copy_file(contam_dst, Path(sync_dir) / "contamination_report.json")
+    else:
+        eval_examples = []
+        for eval_name in cfg.get("contamination_check_datasets", []):
+            eval_examples.extend(load_benchmark(eval_name, seed=data_seed))
+
+        if eval_examples:
+            train_examples, contam_report = filter_contaminated(
+                train_examples, eval_examples, ngram_n=13
+            )
+            contam_path = Path(output_dir) / "contamination_report.json"
+            write_json(contam_path, contam_report)
+            if sync_dir is not None:
+                atomic_copy_file(contam_path, Path(sync_dir) / "contamination_report.json")
 
     # 2. Optional capability-frontier prompt filter (0 < pass@k < 1)
     frontier_path = args.frontier_ids or cfg.get("frontier_ids")
@@ -371,8 +454,8 @@ def main(argv: list[str] | None = None) -> None:
     grpo_kwargs: dict[str, Any] = {
         "output_dir": output_dir,
         "learning_rate": float(cfg.get("learning_rate", 5e-6)),
-        "per_device_train_batch_size": int(cfg.get("per_device_train_batch_size", 1)),
-        "gradient_accumulation_steps": int(cfg.get("gradient_accumulation_steps", 4)),
+        "per_device_train_batch_size": per_device_train_batch_size,
+        "gradient_accumulation_steps": gradient_accumulation_steps,
         "num_generations": num_generations,
         "generation_batch_size": generation_batch_size,
         "max_prompt_length": int(cfg.get("max_prompt_length", 1024)),
