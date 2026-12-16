@@ -10,6 +10,7 @@ from typing import Any, Iterable, Optional
 
 import yaml
 
+from .contamination import load_excluded_ids
 from .data import get_dataset_pins, load_benchmark
 from .metrics import mcnemar_exact_pvalue, summarize_predictions
 from .perturbations import PERTURBATIONS, apply_perturbation
@@ -112,8 +113,12 @@ def _config_to_arg_defaults(cfg: dict[str, Any]) -> dict[str, Any]:
         "max_pixels": "max_pixels",
         "max_model_len": "max_model_len",
         "max_seq_length": "max_model_len",
+        "gpu_memory_utilization": "gpu_memory_utilization",
         "temperature": "temperature",
+        "top_p": "top_p",
         "seed": "seed",
+        "data_seed": "data_seed",
+        "exclude_ids_from": "exclude_ids_from",
         "perturb": "perturb",
         "perturbation": "perturb",
         "severity": "severity",
@@ -151,9 +156,13 @@ def build_eval_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-new-tokens", type=int, default=384)
     parser.add_argument("--max-pixels", type=int, default=DEFAULT_MAX_PIXELS)
     parser.add_argument("--max-model-len", type=int, default=4096)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=None)
     parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--top-p", type=float, default=None)
     parser.add_argument("--num-samples", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--data-seed", type=int, default=None)
+    parser.add_argument("--exclude-ids-from", default=None)
     parser.add_argument("--perturb", choices=PERTURBATIONS, default="none")
     parser.add_argument("--severity", type=float, default=0.0)
     parser.add_argument("--no-confidence", action="store_true")
@@ -405,12 +414,27 @@ def validate_adapter_base_model(
     )
 
 
+def _detect_cuda_compute_capability() -> Optional[tuple[int, int]]:
+    """Return ``(major, minor)`` CUDA compute capability if a GPU is available, else None."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            major, minor = torch.cuda.get_device_capability(0)
+            return int(major), int(minor)
+    except Exception:
+        pass
+    return None
+
+
 def _build_vllm_kwargs(
     model_id: str,
     adapter_path: Optional[str] = None,
     max_seq_length: int = 4096,
     max_pixels: Optional[int] = DEFAULT_MAX_PIXELS,
     max_images_per_prompt: int = 8,
+    gpu_memory_utilization: Optional[float] = None,
+    compute_capability: Optional[tuple[int, int]] = None,
 ) -> dict[str, Any]:
     """Construct validated vLLM LLM(...) kwargs for multimodal VLM evaluation."""
     llm_kwargs: dict[str, Any] = {
@@ -421,6 +445,14 @@ def _build_vllm_kwargs(
     }
     if max_pixels is not None:
         llm_kwargs["mm_processor_kwargs"] = {"max_pixels": int(max_pixels)}
+    if gpu_memory_utilization is not None:
+        llm_kwargs["gpu_memory_utilization"] = float(gpu_memory_utilization)
+
+    cc = compute_capability if compute_capability is not None else _detect_cuda_compute_capability()
+    if cc is not None and cc[0] < 8:
+        # Pre-Ampere GPUs (e.g. Tesla T4, SM 7.5) lack native bf16 and have tight 16 GB VRAM
+        llm_kwargs["dtype"] = "half"
+        llm_kwargs["enforce_eager"] = True
 
     if adapter_path:
         validate_adapter_base_model(model_id=model_id, adapter_path=adapter_path)
@@ -440,6 +472,7 @@ def _load_vllm_engine(
     adapter_path: Optional[str] = None,
     max_seq_length: int = 4096,
     max_pixels: Optional[int] = DEFAULT_MAX_PIXELS,
+    gpu_memory_utilization: Optional[float] = None,
 ) -> tuple[Any, Any, Any]:
     """Lazily initialize a vLLM engine (with optional LoRA adapter) and HF processor."""
     from vllm import LLM
@@ -453,6 +486,7 @@ def _load_vllm_engine(
         adapter_path=adapter_path,
         max_seq_length=max_seq_length,
         max_pixels=max_pixels,
+        gpu_memory_utilization=gpu_memory_utilization,
     )
     lora_request = (
         LoRARequest("eval_adapter", 1, str(adapter_path)) if adapter_path else None
@@ -617,6 +651,7 @@ def _generate_batch_vllm_multi(
     num_samples: int = 1,
     lora_request: Any = None,
     seed: Optional[int] = None,
+    top_p: Optional[float] = None,
 ) -> list[list[str]]:
     """Generate ``num_samples`` completions per prompt via a single vLLM call (prefix-shared)."""
     from vllm import SamplingParams
@@ -635,11 +670,14 @@ def _generate_batch_vllm_multi(
             vllm_inputs.append({"prompt": prompt_str})
 
     n = max(1, int(num_samples))
+    resolved_top_p = (
+        float(top_p) if top_p is not None else (0.9 if temperature > 0.0 else 1.0)
+    )
     sp_kwargs: dict[str, Any] = {
         "n": n,
         "max_tokens": max_new_tokens,
         "temperature": temperature,
-        "top_p": 0.9 if temperature > 0.0 else 1.0,
+        "top_p": resolved_top_p,
     }
     if seed is not None:
         sp_kwargs["seed"] = seed
@@ -661,6 +699,7 @@ def _generate_batch_vllm(
     temperature: float,
     lora_request: Any = None,
     seed: Optional[int] = None,
+    top_p: Optional[float] = None,
 ) -> list[str]:
     multi = _generate_batch_vllm_multi(
         llm=llm,
@@ -672,6 +711,7 @@ def _generate_batch_vllm(
         num_samples=1,
         lora_request=lora_request,
         seed=seed,
+        top_p=top_p,
     )
     return [seqs[0] if seqs else "" for seqs in multi]
 
@@ -697,6 +737,7 @@ def evaluate_examples(
     include_confidence: bool = True,
     max_new_tokens: int = 384,
     temperature: float = 0.0,
+    top_p: Optional[float] = None,
     perturbation: str = "none",
     severity: float = 0.0,
     seed: int = 42,
@@ -740,6 +781,7 @@ def evaluate_examples(
                 num_samples=n_samples,
                 lora_request=lora_request,
                 seed=seed,
+                top_p=top_p,
             )
             batch_records: list[PredictionRecord] = []
             for ex, sample_texts in zip(batch, raw_multi):
@@ -796,6 +838,7 @@ def evaluate_examples(
                     temperature=temperature,
                     lora_request=lora_request,
                     seed=seed + sample_idx,
+                    top_p=top_p,
                 )
             elif capture_logprobs:
                 gen_result = _generate_batch(
@@ -923,6 +966,7 @@ def main(argv: list[str] | None = None) -> None:
             adapter_path=args.adapter,
             max_seq_length=args.max_model_len,
             max_pixels=args.max_pixels,
+            gpu_memory_utilization=args.gpu_memory_utilization,
         )
     else:
         model, processor = _load_model_and_processor(
@@ -933,14 +977,31 @@ def main(argv: list[str] | None = None) -> None:
             max_pixels=args.max_pixels,
         )
 
+    data_seed = args.data_seed if args.data_seed is not None else args.seed
+    excluded_ids: set[str] = set()
+    if args.exclude_ids_from:
+        excluded_ids = load_excluded_ids(args.exclude_ids_from)
+        print(
+            f"Loaded {len(excluded_ids)} excluded IDs from {args.exclude_ids_from}"
+        )
+
     existing_by_ds: dict[str, list[PredictionRecord]] = {}
     for rec in existing_records:
+        if excluded_ids and str(rec.id) in excluded_ids:
+            continue
         existing_by_ds.setdefault(rec.dataset, []).append(rec)
 
     all_records: list[PredictionRecord] = []
     per_dataset: dict[str, Any] = {}
     for ds_name in args.datasets:
-        examples = load_benchmark(ds_name, limit=args.limit, seed=args.seed)
+        examples = load_benchmark(ds_name, limit=args.limit, seed=data_seed)
+        if excluded_ids:
+            before_n = len(examples)
+            examples = [ex for ex in examples if str(ex.id) not in excluded_ids]
+            print(
+                f"[{ds_name}] Excluded {before_n - len(examples)}/{before_n} IDs "
+                f"-> {len(examples)} remaining"
+            )
         new_recs = evaluate_examples(
             model=model,
             processor=processor,
@@ -949,6 +1010,7 @@ def main(argv: list[str] | None = None) -> None:
             include_confidence=not args.no_confidence,
             max_new_tokens=args.max_new_tokens,
             temperature=args.temperature,
+            top_p=args.top_p,
             perturbation=args.perturb,
             severity=args.severity,
             seed=args.seed,

@@ -764,8 +764,16 @@ def build_rft_sft_records(
     rollout_rows: Sequence[dict[str, Any]],
     min_correct: int = 1,
     include_confidence: bool = True,
+    conf_smoothing: float = 0.0,
 ) -> list[dict[str, Any]]:
-    """Build rejection-sampled SFT records with verified <reasoning> traces and empirical pass@K confidence."""
+    """Build rejection-sampled SFT records with verified <reasoning> traces and pass@K confidence.
+
+    ``conf_smoothing`` applies a symmetric Beta(a, a) prior:
+    ``target_conf = (c + a) / (k + 2a)`` (e.g., ``a = 0.5`` is Jeffreys smoothing,
+    preventing 8/8 items from teaching overconfident ``1.00`` point masses).
+    """
+    if conf_smoothing < 0.0:
+        raise ValueError(f"conf_smoothing must be >= 0.0, got {conf_smoothing}")
     by_pair: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     by_id: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in rollout_rows:
@@ -812,13 +820,15 @@ def build_rft_sft_records(
             continue
 
         empirical_conf = c_correct / k_total
+        target_conf = (c_correct + conf_smoothing) / (k_total + 2.0 * conf_smoothing)
         rec = build_sft_record(
             ex,
             include_confidence=include_confidence,
             think=best_think,
-            confidence=empirical_conf,
+            confidence=target_conf,
         )
         rec["pass_rate"] = empirical_conf
+        rec["target_confidence"] = target_conf
         rec["n_correct"] = c_correct
         rec["n_rollouts"] = k_total
         records.append(rec)

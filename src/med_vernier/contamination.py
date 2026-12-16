@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from pathlib import Path
 from typing import Any, Sequence
 
 from PIL import Image
 
-from .schema import MedicalExample
+from .schema import MedicalExample, read_json
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
@@ -183,3 +184,32 @@ def filter_contaminated(
         "flagged_ngram_ids": flagged_ngram,
     }
     return clean, report
+
+
+def load_excluded_ids(path: str | Path) -> set[str]:
+    """Load flagged/excluded example IDs from a contamination report JSON or JSON ID list."""
+    payload = read_json(Path(path))
+    if isinstance(payload, list):
+        return {str(x) for x in payload}
+    if isinstance(payload, dict):
+        excluded: set[str] = set()
+        id_keys = (
+            "flagged_image_ids",
+            "flagged_exact_ids",
+            "flagged_ngram_ids",
+            "removed_ids",
+            "excluded_ids",
+        )
+        found_any = False
+        for key in id_keys:
+            if key in payload:
+                found_any = True
+                val = payload[key]
+                if isinstance(val, list):
+                    excluded.update(str(x) for x in val)
+        if found_any:
+            return excluded
+    raise ValueError(
+        f"Unsupported excluded-IDs JSON format at {path}: expected a list of IDs or "
+        "a contamination_report.json dict containing flagged_*_ids / excluded_ids."
+    )

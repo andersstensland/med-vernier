@@ -280,6 +280,33 @@ def test_build_sft_record_and_rft_sft_records() -> None:
     assert "<reasoning>Enlarged cardiac silhouette.</reasoning>" in asst_text
     assert "<confidence>0.75</confidence>" in asst_text
 
+    # Jeffreys Beta(0.5, 0.5) smoothing: 8/8 -> (8.5/9) = 0.94, 4/8 -> 0.50, 1/8 -> (1.5/9) = 0.17
+    ex_all = MedicalExample(id="ex_8of8", dataset="vqa_rad_train", modality="multimodal", question="Q?", answer="yes", answer_type="yesno", image=img)
+    ex_one = MedicalExample(id="ex_1of8", dataset="vqa_rad_train", modality="multimodal", question="Q?", answer="yes", answer_type="yesno", image=img)
+    k8_rollouts = [
+        *[
+            {"id": "ex_8of8", "dataset": "vqa_rad_train", "correct": True, "raw_output": "<reasoning>Clear.</reasoning><answer>yes</answer><confidence>0.95</confidence>"}
+            for _ in range(8)
+        ],
+        {"id": "ex_1of8", "dataset": "vqa_rad_train", "correct": True, "raw_output": "<reasoning>Subtle.</reasoning><answer>yes</answer><confidence>0.55</confidence>"},
+        *[
+            {"id": "ex_1of8", "dataset": "vqa_rad_train", "correct": False, "raw_output": "<reasoning>Wrong.</reasoning><answer>no</answer><confidence>0.80</confidence>"}
+            for _ in range(7)
+        ],
+    ]
+    smoothed = build_rft_sft_records(
+        [ex_all, ex_one], k8_rollouts, min_correct=1, include_confidence=True, conf_smoothing=0.5
+    )
+    assert len(smoothed) == 2
+    assert smoothed[0]["pass_rate"] == pytest.approx(1.0)
+    assert smoothed[0]["target_confidence"] == pytest.approx(8.5 / 9.0)
+    assert "<confidence>0.94</confidence>" in smoothed[0]["messages"][2]["content"][0]["text"]
+    assert smoothed[1]["pass_rate"] == pytest.approx(0.125)
+    assert smoothed[1]["target_confidence"] == pytest.approx(1.5 / 9.0)
+    assert "<confidence>0.17</confidence>" in smoothed[1]["messages"][2]["content"][0]["text"]
+    with pytest.raises(ValueError, match="conf_smoothing"):
+        build_rft_sft_records([ex_all], k8_rollouts, conf_smoothing=-0.1)
+
 
 def test_split_train_val_grouped_prevents_image_leakage() -> None:
     # 5 distinct images, 3 questions each = 15 examples

@@ -168,3 +168,52 @@ def test_table_excludes_smoke_and_report_and_applies_holm_bonferroni(tmp_path: P
     assert "90.0%*" not in md  # Adjusted p >= 0.05 suppresses false-positive star
     assert "0.040" in md  # Uses macro AdaECE
     assert "0.100" in md  # Uses macro AURC
+
+
+def test_frontier_cli_excludes_contaminated_ids_before_anchor_selection(tmp_path: Path) -> None:
+    from med_vernier.filter_frontier import main as frontier_main
+    from med_vernier.schema import read_json
+
+    rollouts_path = tmp_path / "rollouts.jsonl"
+    contam_path = tmp_path / "contamination_report.json"
+    out_path = tmp_path / "frontier.json"
+
+    rows = [
+        *[{"id": "dirty_easy", "correct": True} for _ in range(8)],
+        *[{"id": "dirty_mid", "correct": i < 4} for i in range(8)],
+        *[{"id": "clean_easy", "correct": True} for _ in range(8)],
+        *[{"id": "clean_hard", "correct": False} for _ in range(8)],
+        *[{"id": "clean_mid1", "correct": i < 4} for i in range(8)],
+        *[{"id": "clean_mid2", "correct": i < 5} for i in range(8)],
+    ]
+    write_jsonl(rollouts_path, rows)
+    write_json(
+        contam_path,
+        {
+            "flagged_image_ids": ["dirty_easy"],
+            "flagged_exact_ids": ["dirty_mid"],
+            "flagged_ngram_ids": [],
+        },
+    )
+
+    frontier_main(
+        [
+            "--rollouts",
+            str(rollouts_path),
+            "--exclude-ids-from",
+            str(contam_path),
+            "--stratified-anchor-fraction",
+            "0.33",
+            "--output",
+            str(out_path),
+            "--seed",
+            "42",
+        ]
+    )
+
+    payload = read_json(out_path)
+    assert "dirty_easy" not in payload["frontier_ids"]
+    assert "dirty_mid" not in payload["frontier_ids"]
+    assert payload["report"]["total_prompts"] == 4
+    assert payload["report"]["excluded_contaminated_prompts"] == 2
+    assert payload["report"]["kept_frontier"] == 2

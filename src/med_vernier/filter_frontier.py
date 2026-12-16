@@ -14,6 +14,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from .contamination import load_excluded_ids
 from .schema import read_jsonl, write_json
 
 
@@ -159,10 +160,21 @@ def main(argv: list[str] | None = None) -> None:
         default=0.0,
         help="Optional fraction of kept prompts allocated to balanced easy/hard anchors (0.0 disables).",
     )
+    parser.add_argument(
+        "--exclude-ids-from",
+        default=None,
+        help="Optional contamination_report.json or JSON list of IDs to exclude before frontier selection.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
 
     rows = read_jsonl(args.rollouts)
+    excluded_prompt_count = 0
+    if args.exclude_ids_from:
+        excluded_ids = load_excluded_ids(args.exclude_ids_from)
+        raw_prompt_ids = {str(r["id"]) for r in rows}
+        rows = [r for r in rows if str(r["id"]) not in excluded_ids]
+        excluded_prompt_count = len(raw_prompt_ids & excluded_ids)
     pass_counts = build_pass_counts_from_rollouts(rows)
     if args.stratified_anchor_fraction > 0.0:
         kept_ids, report = select_stratified_frontier_ids(
@@ -176,6 +188,9 @@ def main(argv: list[str] | None = None) -> None:
         kept_ids, report = select_frontier_ids(
             pass_counts, min_rate=args.min_rate, max_rate=args.max_rate
         )
+    if args.exclude_ids_from:
+        report["excluded_contaminated_prompts"] = excluded_prompt_count
+        report["exclude_ids_from"] = str(args.exclude_ids_from)
     payload = {"report": report, "frontier_ids": kept_ids}
     write_json(Path(args.output), payload)
     kept_n = report.get("kept_total", report["kept_frontier"])

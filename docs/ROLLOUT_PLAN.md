@@ -146,7 +146,7 @@ Never advance to the next compute tier until every criterion in the active gate 
 | Phase | Notebook | Primary Config / Flags |
 |---|---|---|
 | Phase 0 (Smoke) & Phase 1a (Baseline) | `notebooks/01_smoke_and_baseline_eval.ipynb` | `configs/base.yaml`, `RUN_SMOKE=True`, `RUN_BASELINE=True` |
-| Phase 2b (`pass@8` Mining & Frontier) | `notebooks/01_smoke_and_baseline_eval.ipynb` | `RUN_PASSK_MINING=True` (`--num-samples 8 --temperature 0.7`) → `med-vernier-frontier --stratified-anchor-fraction 0.15` |
-| Phase 2a & 4a (LoRA SFT / Calibrated-RFT) | `notebooks/02_train_sft.ipynb` | `configs/sft.yaml`, optional `RFT_ROLLOUTS`, `SEED ∈ {42, 137, 2025}` |
+| Phase 2a (`pass@8` Mining & Frontier) | `notebooks/01_smoke_and_baseline_eval.ipynb` | `RUN_PASSK_MINING=True` (`--num-samples 8 --exclude-ids-from contamination_report.json`) → `med-vernier-frontier --stratified-anchor-fraction 0.15` |
+| Phase 2b & 4a (LoRA SFT / Calibrated-RFT) | `notebooks/02_train_sft.ipynb` | `configs/sft.yaml`, optional `RFT_ROLLOUTS`, `SEED ∈ {42, 137, 2025}` |
 | Phase 3a & 4b (Binary / Brier / Frontier GRPO) | `notebooks/03_train_grpo.ipynb` | `configs/grpo_binary.yaml`, `configs/grpo_brier.yaml`, `configs/grpo_brier_frontier.yaml`, `SEED ∈ {42, 137, 2025}` |
 | Phase 3c (Anti-Hack Bare-Brier & Log-Score Ablations) | `notebooks/03_train_grpo.ipynb` | `REWARD_MODE='bare_brier'` (`configs/grpo_bare_brier.yaml`) or `REWARD_MODE='log_score'` |

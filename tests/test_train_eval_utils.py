@@ -738,3 +738,117 @@ def test_resolve_cache_dir_uses_env_and_explicit_override(monkeypatch: pytest.Mo
     monkeypatch.setenv("MED_VERNIER_CACHE_DIR", "/content/drive/MyDrive/med-vernier/data/extracted_cache")
     assert resolve_cache_dir() == Path("/content/drive/MyDrive/med-vernier/data/extracted_cache")
     assert resolve_cache_dir("/tmp/custom_cache") == Path("/tmp/custom_cache")
+
+
+def test_load_excluded_ids_and_vllm_turing_and_eval_flags(tmp_path: Path) -> None:
+    from med_vernier.contamination import load_excluded_ids
+    from med_vernier.eval import _build_vllm_kwargs
+    from med_vernier.schema import write_json
+
+    report_path = tmp_path / "contamination_report.json"
+    write_json(
+        report_path,
+        {
+            "flagged_image_ids": ["img_1", "img_2"],
+            "flagged_exact_ids": ["txt_1"],
+            "flagged_ngram_ids": ["ng_1", "img_2"],
+        },
+    )
+    assert load_excluded_ids(report_path) == {"img_1", "img_2", "txt_1", "ng_1"}
+
+    list_path = tmp_path / "ids.json"
+    write_json(list_path, ["a", "b"])
+    assert load_excluded_ids(list_path) == {"a", "b"}
+
+    bad_path = tmp_path / "bad.json"
+    write_json(bad_path, {"unexpected": 123})
+    with pytest.raises(ValueError, match="Unsupported excluded-IDs"):
+        load_excluded_ids(bad_path)
+
+    args = parse_eval_args(
+        [
+            "--exclude-ids-from",
+            str(report_path),
+            "--data-seed",
+            "42",
+            "--seed",
+            "137",
+            "--gpu-memory-utilization",
+            "0.85",
+            "--top-p",
+            "0.95",
+        ]
+    )
+    assert args.exclude_ids_from == str(report_path)
+    assert args.data_seed == 42
+    assert args.seed == 137
+    assert args.gpu_memory_utilization == pytest.approx(0.85)
+    assert args.top_p == pytest.approx(0.95)
+
+    t4_kwargs = _build_vllm_kwargs(
+        model_id="Qwen/Qwen3-VL-4B-Instruct",
+        gpu_memory_utilization=0.85,
+        compute_capability=(7, 5),
+    )
+    assert t4_kwargs["dtype"] == "half"
+    assert t4_kwargs["enforce_eager"] is True
+    assert t4_kwargs["gpu_memory_utilization"] == pytest.approx(0.85)
+
+    l4_kwargs = _build_vllm_kwargs(
+        model_id="Qwen/Qwen3-VL-4B-Instruct",
+        compute_capability=(8, 9),
+    )
+    assert "dtype" not in l4_kwargs
+    assert "enforce_eager" not in l4_kwargs
+
+
+def test_eval_main_excludes_contaminated_ids_and_uses_data_seed(tmp_path: Path) -> None:
+    from med_vernier import eval as eval_mod
+    from med_vernier.schema import write_json
+
+    report_path = tmp_path / "contamination_report.json"
+    write_json(report_path, {"flagged_image_ids": ["drop_me"], "flagged_exact_ids": [], "flagged_ngram_ids": []})
+    out_json = tmp_path / "mine.json"
+
+    examples = [
+        MedicalExample(id="keep_me", dataset="vqa_rad_train", modality="text", question="Q1?", answer="yes", answer_type="yesno"),
+        MedicalExample(id="drop_me", dataset="vqa_rad_train", modality="text", question="Q2?", answer="no", answer_type="yesno"),
+    ]
+    seen_data_seeds: list[int] = []
+    seen_eval_ids: list[str] = []
+
+    def _fake_load_benchmark(name: str, limit=None, seed: int = 42, **kwargs):
+        seen_data_seeds.append(seed)
+        return list(examples)
+
+    def _fake_eval_examples(model, processor, examples, **kwargs):
+        seen_eval_ids.extend(ex.id for ex in examples)
+        return [
+            PredictionRecord(ex.id, ex.dataset, ex.answer, "yes", 0.8, "<reasoning>ok</reasoning><answer>yes</answer><confidence>0.80</confidence>", True, True, True)
+            for ex in examples
+        ]
+
+    with (
+        patch.object(eval_mod, "_load_vllm_engine", return_value=(None, None, None)),
+        patch.object(eval_mod, "load_benchmark", side_effect=_fake_load_benchmark),
+        patch.object(eval_mod, "evaluate_examples", side_effect=_fake_eval_examples),
+    ):
+        eval_mod.main(
+            [
+                "--backend",
+                "vllm",
+                "--datasets",
+                "vqa_rad_train",
+                "--seed",
+                "137",
+                "--data-seed",
+                "42",
+                "--exclude-ids-from",
+                str(report_path),
+                "--output",
+                str(out_json),
+            ]
+        )
+
+    assert seen_data_seeds == [42]
+    assert seen_eval_ids == ["keep_me"]

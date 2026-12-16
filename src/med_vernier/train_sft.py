@@ -74,6 +74,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--sync-dir", default=None)
     parser.add_argument("--rft-rollouts", default=None)
+    parser.add_argument("--rft-conf-smoothing", type=float, default=None)
     parser.add_argument("--resume-from-checkpoint", default=None)
     parser.add_argument("--max-steps", type=int, default=None)
     parser.add_argument("--seed", type=int, default=None)
@@ -85,6 +86,11 @@ def main(argv: list[str] | None = None) -> None:
     output_dir = args.output_dir or cfg["output_dir"]
     sync_dir = args.sync_dir or cfg.get("sync_dir")
     rft_rollouts = args.rft_rollouts or cfg.get("rft_rollouts")
+    rft_conf_smoothing = (
+        args.rft_conf_smoothing
+        if args.rft_conf_smoothing is not None
+        else float(cfg.get("rft_conf_smoothing", 0.5))
+    )
     seed = args.seed if args.seed is not None else int(cfg.get("seed", 42))
     data_seed = args.data_seed if args.data_seed is not None else int(cfg.get("data_seed", 42))
     report_to = resolve_report_to(args.report_to, cfg)
@@ -98,6 +104,7 @@ def main(argv: list[str] | None = None) -> None:
             "output_dir": str(output_dir),
             "sync_dir": str(sync_dir) if sync_dir is not None else None,
             "rft_rollouts": str(rft_rollouts) if rft_rollouts is not None else None,
+            "rft_conf_smoothing": rft_conf_smoothing,
             "seed": seed,
             "data_seed": data_seed,
             "report_to": report_to,
@@ -174,8 +181,12 @@ def main(argv: list[str] | None = None) -> None:
             rollout_rows,
             min_correct=int(cfg.get("rft_min_correct", 1)),
             include_confidence=include_conf,
+            conf_smoothing=rft_conf_smoothing,
         )
-        print(f"Built {len(sft_rows)} Calibrated-RFT SFT records from {rft_rollouts}")
+        print(
+            f"Built {len(sft_rows)} Calibrated-RFT SFT records from {rft_rollouts} "
+            f"(conf_smoothing={rft_conf_smoothing})"
+        )
     else:
         sft_rows = [
             build_sft_record(ex, include_confidence=include_conf) for ex in train_examples

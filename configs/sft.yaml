@@ -12,6 +12,8 @@ lora_r: 16
 lora_alpha: 16
 lora_dropout: 0.0
 include_confidence: true
+# Jeffreys Beta(0.5, 0.5) smoothing for Calibrated-RFT pass@K targets: (c + 0.5) / (k + 1.0)
+rft_conf_smoothing: 0.5
 
 train_datasets:
   - name: vqa_rad_train
