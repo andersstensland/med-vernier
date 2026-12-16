@@ -190,6 +190,74 @@ def brier_calibrated_reward(
     return scores
 
 
+def group_brier_calibrated_reward(
+    completions: Sequence[Any],
+    answer: Sequence[str],
+    answer_type: Sequence[AnswerType] | AnswerType = "yesno",
+    brier_weight: float = 3.0,
+    valid_choices: Optional[Sequence[Any]] = None,
+    id: Optional[Sequence[Any] | Any] = None,
+    dataset: Optional[Sequence[Any] | Any] = None,
+    **kwargs: Any,
+) -> list[float]:
+    """Rao-Blackwellized group-empirical Brier reward: y_i + lambda * (1 - (p_i - y_bar_g)^2).
+
+    Replacing single-rollout ``y_i`` inside the Brier term with the prompt's G-rollout
+    empirical pass rate ``y_bar_g`` eliminates Brier's ``(2p - 1) * Cov(y, p)`` upward
+    leakage and expands the anti-sabotage bound G-fold (pointwise accuracy dominance
+    holds for ``lambda < G / (2 + 1/G)``; e.g., ``lambda < 3.76`` at ``G = 8``).
+    """
+    if brier_weight <= 0.0:
+        raise ValueError(
+            f"brier_weight must be > 0 for group_brier_calibrated_reward, got {brier_weight}"
+        )
+
+    n = len(completions)
+    types = _broadcast(answer_type, n)
+    choices_list = _broadcast_valid_choices(valid_choices, n)
+    ids = _broadcast(id, n) if id is not None else [None] * n
+    datasets = _broadcast(dataset, n) if dataset is not None else [None] * n
+
+    parsed_list = []
+    ys: list[float] = []
+    groups: dict[tuple[Any, Any], list[int]] = {}
+    for idx, (comp, gold, atype, vchoices) in enumerate(
+        zip(completions, answer, types, choices_list)
+    ):
+        text = extract_completion_text(comp)
+        parsed = parse_response(
+            text, atype, valid_choices=vchoices, require_confidence=True
+        )
+        parsed_list.append(parsed)
+        y = 1.0 if (parsed.parse_ok and is_correct(parsed.answer, gold, atype)) else 0.0
+        ys.append(y)
+        group_key = (
+            str(datasets[idx]) if datasets[idx] is not None else "",
+            str(ids[idx]) if ids[idx] is not None else "__single_group__",
+        )
+        groups.setdefault(group_key, []).append(idx)
+
+    y_bar_by_idx = [0.0] * n
+    for idxs in groups.values():
+        mean_y = sum(ys[j] for j in idxs) / len(idxs)
+        for j in idxs:
+            y_bar_by_idx[j] = mean_y
+
+    scores: list[float] = []
+    for idx, parsed in enumerate(parsed_list):
+        if not parsed.parse_ok:
+            scores.append(0.0)
+            continue
+        y = ys[idx]
+        if parsed.confidence is None:
+            scores.append(y)
+            continue
+        p = parsed.confidence
+        brier_skill = 1.0 - (p - y_bar_by_idx[idx]) ** 2
+        scores.append(y + brier_weight * brier_skill)
+    return scores
+
+
 def bare_brier_reward(
     completions: Sequence[Any],
     answer: Sequence[str],
@@ -361,7 +429,32 @@ def make_reward_funcs(
         _log_score.__name__ = "log_score_calibrated_reward"
         return [_log_score, _fmt]
 
+    if mode == "group_brier":
+        def _fmt(completions: Sequence[Any], **kwargs: Any) -> list[float]:
+            return format_reward(
+                completions,
+                answer_type=kwargs.get("answer_type", "yesno"),
+                require_confidence=True,
+                weight=format_weight,
+                valid_choices=kwargs.get("valid_choices"),
+            )
+
+        def _group_brier(completions: Sequence[Any], **kwargs: Any) -> list[float]:
+            return group_brier_calibrated_reward(
+                completions,
+                answer=kwargs["answer"],
+                answer_type=kwargs.get("answer_type", "yesno"),
+                brier_weight=brier_weight,
+                valid_choices=kwargs.get("valid_choices"),
+                id=kwargs.get("id"),
+                dataset=kwargs.get("dataset"),
+            )
+
+        _fmt.__name__ = "format_reward"
+        _group_brier.__name__ = "group_brier_calibrated_reward"
+        return [_group_brier, _fmt]
+
     raise ValueError(
         f"Unknown reward mode: {mode!r} "
-        "(expected 'binary', 'brier', 'bare_brier', or 'log_score')"
+        "(expected 'binary', 'brier', 'bare_brier', 'log_score', or 'group_brier')"
     )

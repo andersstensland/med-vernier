@@ -8,6 +8,7 @@ from med_vernier.rewards import (
     binary_accuracy_reward,
     brier_calibrated_reward,
     format_reward,
+    group_brier_calibrated_reward,
     log_score_calibrated_reward,
     make_reward_funcs,
 )
@@ -195,3 +196,63 @@ def test_log_score_calibrated_reward_dominance_and_properness() -> None:
 
     with pytest.raises(ValueError):
         make_reward_funcs(mode="nonexistent")
+
+
+def test_group_brier_grouping_properness_and_pointwise_antihack() -> None:
+    # Two prompts in one batch:
+    # - p1 (4 rollouts): 2/4 correct -> y_bar = 0.5
+    # - p2 (2 rollouts): 0/2 correct -> y_bar = 0.0
+    comps = [
+        _fmt("yes", 0.50),  # p1: correct, optimal p=0.5 -> 1 + 3*(1 - 0) = 4.0
+        _fmt("yes", 0.90),  # p1: correct, overconf p=0.9 -> 1 + 3*(1 - 0.16) = 3.52
+        _fmt("no", 0.50),   # p1: wrong, optimal p=0.5 -> 0 + 3*(1 - 0) = 3.0
+        _fmt("no", 0.90),   # p1: wrong, overconf p=0.9 -> 0 + 3*(1 - 0.16) = 2.52
+        _fmt("no", 0.00),   # p2: wrong, y_bar=0.0, p=0.0 -> 0 + 3*(1 - 0) = 3.0
+        _fmt("no", 0.90),   # p2: wrong, y_bar=0.0, p=0.9 -> 0 + 3*(1 - 0.81) = 0.57
+    ]
+    scores = group_brier_calibrated_reward(
+        comps,
+        answer=["yes"] * 6,
+        brier_weight=3.0,
+        id=["p1", "p1", "p1", "p1", "p2", "p2"],
+        dataset=["vqa_rad_train"] * 6,
+    )
+    assert scores == pytest.approx([4.0, 3.52, 3.0, 2.52, 3.0, 0.57])
+    # Optimal confidence p=0.5 beats overconfident p=0.9 for BOTH y=1 and y=0 in p1
+    assert scores[0] > scores[1]
+    assert scores[2] > scores[3]
+
+    # Pointwise anti-hack dominance at G=8, lambda=3.0 (< 8/(2+1/8) = 3.76):
+    # flipping rollout 0 from wrong -> right must strictly increase its reward for ANY p_0 and ANY other_correct in 0..7
+    for other_correct in range(8):
+        for p0 in (0.0, 0.25, 0.5, 0.75, 1.0):
+            others = [_fmt("yes", 0.5)] * other_correct + [_fmt("no", 0.5)] * (7 - other_correct)
+            r_wrong = group_brier_calibrated_reward(
+                [_fmt("no", p0)] + others, answer=["yes"] * 8, brier_weight=3.0, id=["g"] * 8
+            )[0]
+            r_right = group_brier_calibrated_reward(
+                [_fmt("yes", p0)] + others, answer=["yes"] * 8, brier_weight=3.0, id=["g"] * 8
+            )[0]
+            assert r_right > r_wrong
+
+    # Missing confidence -> y_i only; unparseable -> 0.0
+    edge = group_brier_calibrated_reward(
+        ["<reasoning>ok</reasoning><answer>yes</answer>", "gibberish"],
+        answer=["yes", "yes"],
+        brier_weight=3.0,
+        id=["e1", "e1"],
+    )
+    assert edge == pytest.approx([1.0, 0.0])
+
+    # Wiring through make_reward_funcs
+    funcs = make_reward_funcs(mode="group_brier", brier_weight=3.0, format_weight=0.2)
+    assert funcs[0].__name__ == "group_brier_calibrated_reward"
+    assert funcs[0](
+        comps,
+        answer=["yes"] * 6,
+        id=["p1", "p1", "p1", "p1", "p2", "p2"],
+        dataset=["vqa_rad_train"] * 6,
+    ) == pytest.approx(scores)
+
+    with pytest.raises(ValueError, match="brier_weight"):
+        group_brier_calibrated_reward([_fmt("yes", 0.5)], answer=["yes"], brier_weight=0.0)

@@ -25,7 +25,7 @@ from .eval import adapter_targets_vision_layers, apply_max_pixels
 from .rewards import make_reward_funcs
 from .schema import read_json, write_json
 
-REWARD_MODES = ("binary", "brier", "bare_brier", "log_score")
+REWARD_MODES = ("binary", "brier", "bare_brier", "log_score", "group_brier")
 _INIT_MERGE_MARKER = ".init_adapter_source.json"
 
 
