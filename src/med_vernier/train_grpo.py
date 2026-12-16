@@ -441,6 +441,7 @@ def main(argv: list[str] | None = None) -> None:
     train_dataset = build_grpo_dataset(
         train_examples,
         include_confidence=include_confidence,
+        max_pixels=cfg.get("max_pixels"),
     )
 
     reward_funcs = make_reward_funcs(

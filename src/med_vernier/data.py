@@ -7,6 +7,7 @@ CPU-only unit tests run without them.
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import random
 import re
@@ -857,6 +858,27 @@ def build_grpo_record(
     }
 
 
+def cap_image_pixels(img: Any, max_pixels: Optional[int]) -> Any:
+    """Downscale a PIL image in aspect-ratio-preserving fashion if ``w * h > max_pixels``."""
+    if max_pixels is None or int(max_pixels) <= 0:
+        return img
+    if not isinstance(img, Image.Image):
+        return img
+    w, h = img.size
+    limit = int(max_pixels)
+    if w <= 0 or h <= 0 or (w * h) <= limit:
+        return img
+    scale = math.sqrt(limit / float(w * h))
+    new_w = max(1, int(w * scale))
+    new_h = max(1, int(h * scale))
+    resample = (
+        Image.Resampling.LANCZOS
+        if hasattr(Image, "Resampling")
+        else Image.LANCZOS  # type: ignore[attr-defined]
+    )
+    return img.resize((new_w, new_h), resample)
+
+
 def _example_images_list(example: MedicalExample) -> list[Any]:
     if getattr(example, "images", None):
         return [img for img in example.images if img is not None]
@@ -868,9 +890,12 @@ def _example_images_list(example: MedicalExample) -> list[Any]:
 def build_grpo_dataset(
     examples: Sequence[MedicalExample],
     include_confidence: bool = True,
+    max_pixels: Optional[int] = None,
 ) -> Any:
     """Build a PyArrow-safe HF Dataset for GRPOTrainer with embed_pil=False prompts.
 
+    - When ``max_pixels`` is set, pre-downscales oversized PIL images so vLLM colocate
+      rollouts (which ignore post-init HF processor mutations) cannot exceed ``max_model_len``.
     - For text-only pools (no example carries an image), omits ``image``/``images`` so VLM
       GRPOTrainer multimodal checks are not tripped by an all-None Image column.
     - When any example carries >1 image (e.g. MedXpertQA-MM), emits an ``images`` column
@@ -884,7 +909,10 @@ def build_grpo_dataset(
         build_grpo_record(ex, include_confidence=include_confidence, embed_pil=False)
         for ex in examples
     ]
-    row_images = [_example_images_list(ex) for ex in examples]
+    row_images = [
+        [cap_image_pixels(img, max_pixels) for img in _example_images_list(ex)]
+        for ex in examples
+    ]
     has_any_image = any(bool(imgs) for imgs in row_images)
     has_multi_image = any(len(imgs) > 1 for imgs in row_images)
     columns: dict[str, list[Any]] = {

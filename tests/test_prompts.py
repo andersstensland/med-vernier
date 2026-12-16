@@ -308,6 +308,21 @@ def test_build_sft_record_and_rft_sft_records() -> None:
         build_rft_sft_records([ex_all], k8_rollouts, conf_smoothing=-0.1)
 
 
+def test_cap_image_pixels_downscales_oversized_images_preserving_aspect() -> None:
+    from med_vernier.data import cap_image_pixels
+
+    small = Image.new("RGB", (512, 512), color=(10, 20, 30))
+    assert cap_image_pixels(small, 589824) is small
+
+    huge = Image.new("RGB", (2400, 1600), color=(40, 50, 60))
+    capped = cap_image_pixels(huge, 589824)
+    w, h = capped.size
+    assert w * h <= 589824
+    assert w * h > 550000
+    assert abs((w / h) - (2400 / 1600)) < 0.02
+    assert cap_image_pixels(huge, None) is huge
+
+
 def test_split_train_val_grouped_prevents_image_leakage() -> None:
     # 5 distinct images, 3 questions each = 15 examples
     examples: list[MedicalExample] = []
