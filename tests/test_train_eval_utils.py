@@ -296,9 +296,15 @@ def test_resolve_report_to_and_scale_rewards(monkeypatch: pytest.MonkeyPatch) ->
     assert grpo_resolve_report_to(None, {}) == "wandb"
 
     assert _parse_scale_rewards(None) is None
-    assert _parse_scale_rewards("false") is False
-    assert _parse_scale_rewards("true") is True
+    assert _parse_scale_rewards("false") == "none"
+    assert _parse_scale_rewards(False) == "none"
+    assert _parse_scale_rewards("none") == "none"
+    assert _parse_scale_rewards("true") == "group"
+    assert _parse_scale_rewards(True) == "group"
     assert _parse_scale_rewards("group") == "group"
+    assert _parse_scale_rewards("batch") == "batch"
+    with pytest.raises(ValueError, match="scale-rewards"):
+        _parse_scale_rewards("invalid_mode")
 
 
 def test_build_vllm_kwargs_multi_image_max_pixels_and_vision_guard(tmp_path: Path) -> None:

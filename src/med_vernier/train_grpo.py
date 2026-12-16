@@ -55,17 +55,24 @@ def resolve_report_to(cli_value: Optional[str], cfg: dict[str, Any]) -> str:
     return "wandb" if os.environ.get("WANDB_API_KEY") else "none"
 
 
-def _parse_scale_rewards(value: Any) -> Any:
+def _parse_scale_rewards(value: Any) -> Optional[str]:
+    """Normalize CLI/YAML ``scale_rewards`` values to TRL 1.x strings ('group', 'batch', 'none')."""
     if value is None:
         return None
     if isinstance(value, bool):
-        return value
+        return "group" if value else "none"
     text = str(value).strip().lower()
-    if text in {"true", "1", "yes"}:
-        return True
+    if not text:
+        return None
+    if text in {"true", "1", "yes", "group"}:
+        return "group"
     if text in {"false", "0", "no", "none"}:
-        return False
-    return str(value).strip()
+        return "none"
+    if text == "batch":
+        return "batch"
+    raise ValueError(
+        f"Invalid --scale-rewards value {value!r}; expected one of 'group', 'batch', 'none', 'true', 'false'."
+    )
 
 
 def _save_resolved_config(
@@ -245,6 +252,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--init-adapter", default=None)
     parser.add_argument("--resume-from-checkpoint", default=None)
     parser.add_argument("--max-steps", type=int, default=None)
+    parser.add_argument("--learning-rate", type=float, default=None)
+    parser.add_argument("--kl-beta", type=float, default=None)
     parser.add_argument("--per-device-train-batch-size", type=int, default=None)
     parser.add_argument("--gradient-accumulation-steps", type=int, default=None)
     parser.add_argument("--num-generations", type=int, default=None)
@@ -277,6 +286,16 @@ def main(argv: list[str] | None = None) -> None:
     data_seed = args.data_seed if args.data_seed is not None else int(cfg.get("data_seed", 42))
     report_to = resolve_report_to(args.report_to, cfg)
     max_steps = args.max_steps if args.max_steps is not None else int(cfg.get("max_steps", 400))
+    learning_rate = (
+        args.learning_rate
+        if args.learning_rate is not None
+        else float(cfg.get("learning_rate", 5e-6))
+    )
+    kl_beta = (
+        args.kl_beta
+        if args.kl_beta is not None
+        else float(cfg.get("kl_beta", 0.04))
+    )
     save_total_limit = int(cfg.get("save_total_limit", 2))
     (
         per_device_train_batch_size,
@@ -313,6 +332,8 @@ def main(argv: list[str] | None = None) -> None:
             "data_seed": data_seed,
             "report_to": report_to,
             "max_steps": max_steps,
+            "learning_rate": learning_rate,
+            "kl_beta": kl_beta,
             "per_device_train_batch_size": per_device_train_batch_size,
             "gradient_accumulation_steps": gradient_accumulation_steps,
             "num_generations": num_generations,
@@ -454,7 +475,7 @@ def main(argv: list[str] | None = None) -> None:
     use_bf16 = bool(torch.cuda.is_bf16_supported())
     grpo_kwargs: dict[str, Any] = {
         "output_dir": output_dir,
-        "learning_rate": float(cfg.get("learning_rate", 5e-6)),
+        "learning_rate": learning_rate,
         "per_device_train_batch_size": per_device_train_batch_size,
         "gradient_accumulation_steps": gradient_accumulation_steps,
         "num_generations": num_generations,
@@ -462,7 +483,7 @@ def main(argv: list[str] | None = None) -> None:
         "max_prompt_length": int(cfg.get("max_prompt_length", 1024)),
         "max_completion_length": int(cfg.get("max_completion_length", 384)),
         "max_steps": max_steps,
-        "beta": float(cfg.get("kl_beta", 0.04)),
+        "beta": kl_beta,
         "logging_steps": int(cfg.get("logging_steps", 5)),
         "save_steps": int(cfg.get("save_steps", 50)),
         "save_total_limit": save_total_limit,
