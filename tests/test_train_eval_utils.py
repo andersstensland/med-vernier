@@ -85,6 +85,24 @@ def test_jsonl_logger_callback_local_and_atomic_sync(tmp_path: Path) -> None:
     assert not list(sync_dir.glob("*.tmp*"))
 
 
+def test_jsonl_logger_callback_preserves_synced_history_on_resume(tmp_path: Path) -> None:
+    """Resuming on a fresh local VM must restore prior synced metrics before appending."""
+    sync_dir = tmp_path / "drive"
+    cb1 = JsonlLoggerCallback(local_dir=tmp_path / "vm1", sync_dir=sync_dir)
+    control = SimpleNamespace(should_save=False)
+    cb1.on_log(args=None, state=SimpleNamespace(global_step=5, epoch=0.1), control=control, logs={"loss": 1.0})
+    cb1.on_log(args=None, state=SimpleNamespace(global_step=10, epoch=0.2), control=control, logs={"loss": 0.8})
+
+    # Simulate fresh Colab VM with empty local_dir resuming against same sync_dir
+    vm2_local = tmp_path / "vm2"
+    cb2 = JsonlLoggerCallback(local_dir=vm2_local, sync_dir=sync_dir)
+    cb2.on_log(args=None, state=SimpleNamespace(global_step=15, epoch=0.3), control=control, logs={"loss": 0.6})
+
+    synced_rows = read_jsonl(sync_dir / "train_metrics.jsonl")
+    assert [r["step"] for r in synced_rows] == [5, 10, 15]
+    assert read_jsonl(vm2_local / "train_metrics.jsonl") == synced_rows
+
+
 def test_atomic_drive_sync_callback_copies_and_prunes(tmp_path: Path) -> None:
     local_dir = tmp_path / "local"
     sync_dir = tmp_path / "drive"

@@ -318,6 +318,7 @@ def main(argv: list[str] | None = None) -> None:
     scale_rewards = _parse_scale_rewards(
         args.scale_rewards if args.scale_rewards is not None else cfg.get("scale_rewards")
     )
+    frontier_path = args.frontier_ids or cfg.get("frontier_ids")
 
     resolved_cfg = dict(cfg)
     resolved_cfg.update(
@@ -340,6 +341,7 @@ def main(argv: list[str] | None = None) -> None:
             "generation_batch_size": generation_batch_size,
             "gpu_memory_utilization": gpu_memory_utilization,
             "contamination_report": str(args.contamination_report) if args.contamination_report else None,
+            "frontier_ids": str(frontier_path) if frontier_path else None,
             "include_confidence": include_confidence,
             "scale_rewards": scale_rewards,
         }
@@ -385,7 +387,6 @@ def main(argv: list[str] | None = None) -> None:
                 atomic_copy_file(contam_path, Path(sync_dir) / "contamination_report.json")
 
     # 2. Optional capability-frontier prompt filter (0 < pass@k < 1)
-    frontier_path = args.frontier_ids or cfg.get("frontier_ids")
     if frontier_path:
         frontier_set = set(read_json(frontier_path).get("frontier_ids", []))
         before = len(train_examples)

@@ -151,6 +151,10 @@ class JsonlLoggerCallback:
         payload = {str(k): _to_jsonable(v) for k, v in record.items()}
         payload.setdefault("timestamp", datetime.now(timezone.utc).isoformat())
         self.local_dir.mkdir(parents=True, exist_ok=True)
+        if self.sync_dir is not None and not self.local_path.exists():
+            synced_path = self.sync_dir / self.filename
+            if synced_path.is_file() and synced_path.resolve() != self.local_path.resolve():
+                shutil.copy2(synced_path, self.local_path)
         with self.local_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
             fh.flush()
