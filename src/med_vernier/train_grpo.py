@@ -117,32 +117,56 @@ def _is_merged_init_current(merged_dir: Path, init_adapter: str | Path) -> bool:
     return isinstance(marker, dict) and marker.get("init_adapter") == expected
 
 
-def _merge_lora_on_cpu(
-    base_model_source: str | Path,
-    adapter_dir: str | Path,
-    target_dir: Path,
-) -> None:
-    """Merge a LoRA adapter into a clean BF16 checkpoint on CPU (0 GPU VRAM)."""
-    import torch
-    from peft import PeftModel
-    from transformers import AutoModelForImageTextToText, AutoProcessor
-
-    base_m = AutoModelForImageTextToText.from_pretrained(
-        str(base_model_source),
-        torch_dtype=torch.bfloat16,
-        device_map="cpu",
-        low_cpu_mem_usage=True,
+def _resolve_init_adapter_lora_dims(
+    init_adapter: Optional[str | Path],
+    default_r: int,
+    default_alpha: int,
+) -> tuple[int, int]:
+    """Match LoRA rank/alpha to ``init_adapter/adapter_config.json`` when present."""
+    if not init_adapter:
+        return int(default_r), int(default_alpha)
+    cfg_path = Path(init_adapter) / "adapter_config.json"
+    if not cfg_path.is_file():
+        return int(default_r), int(default_alpha)
+    adapter_cfg = read_json(cfg_path)
+    return (
+        int(adapter_cfg.get("r", default_r)),
+        int(adapter_cfg.get("lora_alpha", default_alpha)),
     )
-    peft_m = PeftModel.from_pretrained(base_m, str(adapter_dir))
-    merged_m = peft_m.merge_and_unload()
-    merged_m.save_pretrained(str(target_dir), safe_serialization=True)
-    try:
-        proc = AutoProcessor.from_pretrained(str(adapter_dir))
-    except Exception:
-        proc = AutoProcessor.from_pretrained(str(base_model_source))
-    proc.save_pretrained(str(target_dir))
-    del merged_m, peft_m, base_m, proc
-    gc.collect()
+
+
+def _load_init_adapter_weights(model: Any, init_adapter: str | Path) -> int:
+    """Warm-start a PEFT model's ``default`` LoRA adapter from ``init_adapter``.
+
+    Loading LoRA weights directly into ``FastVisionModel.get_peft_model(...)`` keeps
+    Unsloth's pre-quantized 4-bit base (including ``llm_int8_skip_modules`` for Qwen3-VL
+    vision layers), avoids double-quantization and 8 GB merged-checkpoint churn, and
+    anchors the KL reference to the un-collapsed base model.
+    """
+    from peft import load_peft_weights, set_peft_model_state_dict
+
+    weights = load_peft_weights(str(init_adapter))
+    if not weights:
+        raise ValueError(f"Init adapter {init_adapter} contains no LoRA weights.")
+    incompatible = set_peft_model_state_dict(model, weights, adapter_name="default")
+    unexpected = list(getattr(incompatible, "unexpected_keys", []) or [])
+    if unexpected:
+        raise RuntimeError(
+            f"Unexpected LoRA keys when warm-starting from {init_adapter}: {unexpected[:5]}"
+        )
+    lora_b_sq = 0.0
+    for name, param in model.named_parameters():
+        if "lora_B" in name:
+            lora_b_sq += float(param.detach().float().pow(2).sum().item())
+    if lora_b_sq <= 0.0:
+        raise RuntimeError(
+            f"Warm-start from {init_adapter} failed: lora_B norm is 0.0 after loading."
+        )
+    print(
+        f"Warm-started GRPO LoRA from {init_adapter}: "
+        f"loaded {len(weights)} tensors (||lora_B||_2 = {math.sqrt(lora_b_sq):.4f})"
+    )
+    return len(weights)
 
 
 def _merge_init_adapter_atomically(
@@ -434,25 +458,8 @@ def main(argv: list[str] | None = None) -> None:
 
     from .data import build_grpo_dataset
 
-    model_source = cfg["model_id"]
-    merged_dir: Optional[Path] = None
-    if init_adapter and fast_inference:
-        # Merge SFT/RFT LoRA weights onto clean BF16 base on CPU so Unsloth's vLLM
-        # colocate engine + fresh GRPO LoRA hooks initialize with 0 residual VRAM.
-        merged_dir = Path(output_dir) / "_merged_init_model"
-
-        def _do_init_merge(target_dir: Path) -> None:
-            print(
-                f"Merging init adapter {init_adapter} onto {cfg['model_id']} "
-                f"-> {merged_dir} on CPU for vLLM GRPO..."
-            )
-            _merge_lora_on_cpu(cfg["model_id"], init_adapter, target_dir)
-
-        _merge_init_adapter_atomically(merged_dir, init_adapter, _do_init_merge)
-        model_source = str(merged_dir)
-
     model, processor = FastVisionModel.from_pretrained(
-        model_name=model_source,
+        model_name=cfg["model_id"],
         max_seq_length=int(cfg.get("max_seq_length", 2048)),
         load_in_4bit=load_in_4bit,
         fast_inference=fast_inference,
@@ -469,18 +476,25 @@ def main(argv: list[str] | None = None) -> None:
         if hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
     else:
+        lora_r, lora_alpha = _resolve_init_adapter_lora_dims(
+            init_adapter,
+            default_r=int(cfg.get("lora_r", 16)),
+            default_alpha=int(cfg.get("lora_alpha", 16)),
+        )
         model = FastVisionModel.get_peft_model(
             model,
             finetune_vision_layers=bool(cfg.get("finetune_vision_layers", False)),
             finetune_language_layers=True,
             finetune_attention_modules=True,
             finetune_mlp_modules=True,
-            r=int(cfg.get("lora_r", 16)),
-            lora_alpha=int(cfg.get("lora_alpha", 16)),
+            r=lora_r,
+            lora_alpha=lora_alpha,
             lora_dropout=float(cfg.get("lora_dropout", 0.0)),
             bias="none",
             random_state=seed,
         )
+        if init_adapter:
+            _load_init_adapter_weights(model, init_adapter)
 
     FastVisionModel.for_training(model)
 
@@ -556,36 +570,6 @@ def main(argv: list[str] | None = None) -> None:
         print(f"Saved GRPO ({reward_mode}) adapter -> {final_dir} (synced -> {synced})")
     else:
         print(f"Saved GRPO ({reward_mode}) adapter -> {final_dir}")
-
-    if init_adapter and fast_inference:
-        # Free GPU trainer/vLLM before merging GRPO delta LoRA onto _merged_init_model on CPU
-        # to avoid post-training VRAM OOM and avoid bloating Google Drive with an ~8.9 GB copy.
-        del trainer, model
-        gc.collect()
-        torch.cuda.empty_cache()
-
-        merged_final_dir = Path(output_dir) / "final_merged_model"
-        merged_tmp_dir = Path(output_dir) / "final_merged_model.tmp"
-        if merged_tmp_dir.exists():
-            shutil.rmtree(merged_tmp_dir)
-        merged_tmp_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            print(
-                f"Merging GRPO adapter {final_dir} onto {merged_dir} "
-                f"-> {merged_final_dir} on CPU..."
-            )
-            _merge_lora_on_cpu(merged_dir or cfg["model_id"], final_dir, merged_tmp_dir)
-            if merged_final_dir.exists():
-                shutil.rmtree(merged_final_dir)
-            os.replace(merged_tmp_dir, merged_final_dir)
-        except Exception:
-            if merged_tmp_dir.exists():
-                shutil.rmtree(merged_tmp_dir, ignore_errors=True)
-            raise
-        print(
-            f"Saved merged SFT+GRPO ({reward_mode}) model -> {merged_final_dir} "
-            f"(delta adapter synced -> {synced or final_dir})"
-        )
 
 
 if __name__ == "__main__":

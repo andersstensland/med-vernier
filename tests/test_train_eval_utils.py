@@ -921,3 +921,59 @@ def test_resolve_grpo_batch_settings_aligns_g8_and_rejects_invalid() -> None:
         _resolve_grpo_batch_settings(
             yaml_cfg, cli_num_generations=8, cli_generation_batch_size=12
         )
+
+
+def test_resolve_init_adapter_lora_dims_and_warm_start(tmp_path: Path) -> None:
+    import sys
+    from types import ModuleType
+    from med_vernier.schema import write_json
+    from med_vernier.train_grpo import (
+        _load_init_adapter_weights,
+        _resolve_init_adapter_lora_dims,
+    )
+
+    assert _resolve_init_adapter_lora_dims(None, 16, 16) == (16, 16)
+    ad = tmp_path / "rft_adapter"
+    ad.mkdir()
+    write_json(ad / "adapter_config.json", {"r": 32, "lora_alpha": 64})
+    assert _resolve_init_adapter_lora_dims(ad, 16, 16) == (32, 64)
+
+    class _FakeParam:
+        def __init__(self, val: float) -> None:
+            self.val = val
+        def detach(self): return self
+        def float(self): return self
+        def pow(self, _p: int): return _FakeParam(self.val ** 2)
+        def sum(self): return self
+        def item(self) -> float: return self.val
+
+    class _FakeModel:
+        def __init__(self, b_val: float = 0.0) -> None:
+            self._params = {"layer.0.lora_A.default.weight": _FakeParam(1.0), "layer.0.lora_B.default.weight": _FakeParam(b_val)}
+        def named_parameters(self):
+            return list(self._params.items())
+
+    fake_peft = ModuleType("peft")
+    fake_peft.load_peft_weights = lambda _p: {"layer.0.lora_A.weight": 1.0, "layer.0.lora_B.weight": 0.5}
+
+    def _fake_set(model, weights, adapter_name="default"):
+        assert adapter_name == "default"
+        model._params["layer.0.lora_B.default.weight"].val = weights["layer.0.lora_B.weight"]
+        return SimpleNamespace(unexpected_keys=[])
+
+    fake_peft.set_peft_model_state_dict = _fake_set
+    with patch.dict(sys.modules, {"peft": fake_peft}):
+        m = _FakeModel(0.0)
+        assert _load_init_adapter_weights(m, ad) == 2
+
+    # Unexpected keys must raise
+    fake_peft.set_peft_model_state_dict = lambda *_a, **_kw: SimpleNamespace(unexpected_keys=["bad.key"])
+    with patch.dict(sys.modules, {"peft": fake_peft}):
+        with pytest.raises(RuntimeError, match="Unexpected LoRA keys"):
+            _load_init_adapter_weights(_FakeModel(0.5), ad)
+
+    # Zero lora_B norm after load must raise
+    fake_peft.set_peft_model_state_dict = lambda *_a, **_kw: SimpleNamespace(unexpected_keys=[])
+    with patch.dict(sys.modules, {"peft": fake_peft}):
+        with pytest.raises(RuntimeError, match="lora_B norm is 0.0"):
+            _load_init_adapter_weights(_FakeModel(0.0), ad)
