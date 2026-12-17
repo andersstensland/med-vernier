@@ -117,6 +117,34 @@ def _is_merged_init_current(merged_dir: Path, init_adapter: str | Path) -> bool:
     return isinstance(marker, dict) and marker.get("init_adapter") == expected
 
 
+def _merge_lora_on_cpu(
+    base_model_source: str | Path,
+    adapter_dir: str | Path,
+    target_dir: Path,
+) -> None:
+    """Merge a LoRA adapter into a clean BF16 checkpoint on CPU (0 GPU VRAM)."""
+    import torch
+    from peft import PeftModel
+    from transformers import AutoModelForImageTextToText, AutoProcessor
+
+    base_m = AutoModelForImageTextToText.from_pretrained(
+        str(base_model_source),
+        torch_dtype=torch.bfloat16,
+        device_map="cpu",
+        low_cpu_mem_usage=True,
+    )
+    peft_m = PeftModel.from_pretrained(base_m, str(adapter_dir))
+    merged_m = peft_m.merge_and_unload()
+    merged_m.save_pretrained(str(target_dir), safe_serialization=True)
+    try:
+        proc = AutoProcessor.from_pretrained(str(adapter_dir))
+    except Exception:
+        proc = AutoProcessor.from_pretrained(str(base_model_source))
+    proc.save_pretrained(str(target_dir))
+    del merged_m, peft_m, base_m, proc
+    gc.collect()
+
+
 def _merge_init_adapter_atomically(
     merged_dir: Path,
     init_adapter: str | Path,
@@ -407,22 +435,18 @@ def main(argv: list[str] | None = None) -> None:
     from .data import build_grpo_dataset
 
     model_source = cfg["model_id"]
+    merged_dir: Optional[Path] = None
     if init_adapter and fast_inference:
-        # Merge SFT LoRA weights into a local merged checkpoint so Unsloth's vLLM
-        # colocate engine + fresh GRPO LoRA hooks initialize cleanly.
+        # Merge SFT/RFT LoRA weights onto clean BF16 base on CPU so Unsloth's vLLM
+        # colocate engine + fresh GRPO LoRA hooks initialize with 0 residual VRAM.
         merged_dir = Path(output_dir) / "_merged_init_model"
 
         def _do_init_merge(target_dir: Path) -> None:
-            print(f"Merging init adapter {init_adapter} -> {merged_dir} for vLLM GRPO...")
-            base_m, base_p = FastVisionModel.from_pretrained(
-                model_name=str(init_adapter),
-                max_seq_length=int(cfg.get("max_seq_length", 2048)),
-                load_in_4bit=False,
+            print(
+                f"Merging init adapter {init_adapter} onto {cfg['model_id']} "
+                f"-> {merged_dir} on CPU for vLLM GRPO..."
             )
-            base_m.save_pretrained_merged(str(target_dir), base_p, save_method="merged_16bit")
-            del base_m, base_p
-            gc.collect()
-            torch.cuda.empty_cache()
+            _merge_lora_on_cpu(cfg["model_id"], init_adapter, target_dir)
 
         _merge_init_adapter_atomically(merged_dir, init_adapter, _do_init_merge)
         model_source = str(merged_dir)
@@ -534,17 +558,23 @@ def main(argv: list[str] | None = None) -> None:
         print(f"Saved GRPO ({reward_mode}) adapter -> {final_dir}")
 
     if init_adapter and fast_inference:
+        # Free GPU trainer/vLLM before merging GRPO delta LoRA onto _merged_init_model on CPU
+        # to avoid post-training VRAM OOM and avoid bloating Google Drive with an ~8.9 GB copy.
+        del trainer, model
+        gc.collect()
+        torch.cuda.empty_cache()
+
         merged_final_dir = Path(output_dir) / "final_merged_model"
         merged_tmp_dir = Path(output_dir) / "final_merged_model.tmp"
         if merged_tmp_dir.exists():
             shutil.rmtree(merged_tmp_dir)
         merged_tmp_dir.mkdir(parents=True, exist_ok=True)
         try:
-            model.save_pretrained_merged(
-                str(merged_tmp_dir),
-                processor,
-                save_method="merged_16bit",
+            print(
+                f"Merging GRPO adapter {final_dir} onto {merged_dir} "
+                f"-> {merged_final_dir} on CPU..."
             )
+            _merge_lora_on_cpu(merged_dir or cfg["model_id"], final_dir, merged_tmp_dir)
             if merged_final_dir.exists():
                 shutil.rmtree(merged_final_dir)
             os.replace(merged_tmp_dir, merged_final_dir)
@@ -552,14 +582,10 @@ def main(argv: list[str] | None = None) -> None:
             if merged_tmp_dir.exists():
                 shutil.rmtree(merged_tmp_dir, ignore_errors=True)
             raise
-        synced_merged = sync_final_adapter(merged_final_dir, sync_dir)
-        if synced_merged is not None:
-            print(
-                f"Saved merged SFT+GRPO ({reward_mode}) model -> {merged_final_dir} "
-                f"(synced -> {synced_merged})"
-            )
-        else:
-            print(f"Saved merged SFT+GRPO ({reward_mode}) model -> {merged_final_dir}")
+        print(
+            f"Saved merged SFT+GRPO ({reward_mode}) model -> {merged_final_dir} "
+            f"(delta adapter synced -> {synced or final_dir})"
+        )
 
 
 if __name__ == "__main__":
