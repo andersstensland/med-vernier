@@ -206,6 +206,10 @@ def group_brier_calibrated_reward(
     empirical pass rate ``y_bar_g`` eliminates Brier's ``(2p - 1) * Cov(y, p)`` upward
     leakage and expands the anti-sabotage bound G-fold (pointwise accuracy dominance
     holds for ``lambda < G / (2 + 1/G)``; e.g., ``lambda < 3.76`` at ``G = 8``).
+
+    Single-item groups (``len(idxs) < 2``) have no sibling rollouts so ``y_bar_g == y_i``,
+    which would violate anti-hack dominance whenever ``brier_weight >= 1.0``; in that
+    degenerate case the group-empirical Brier bonus is skipped and only ``y_i`` is returned.
     """
     if brier_weight <= 0.0:
         raise ValueError(
@@ -238,10 +242,13 @@ def group_brier_calibrated_reward(
         groups.setdefault(group_key, []).append(idx)
 
     y_bar_by_idx = [0.0] * n
+    group_size_by_idx = [0] * n
     for idxs in groups.values():
-        mean_y = sum(ys[j] for j in idxs) / len(idxs)
+        g_size = len(idxs)
+        mean_y = sum(ys[j] for j in idxs) / g_size
         for j in idxs:
             y_bar_by_idx[j] = mean_y
+            group_size_by_idx[j] = g_size
 
     scores: list[float] = []
     for idx, parsed in enumerate(parsed_list):
@@ -249,12 +256,120 @@ def group_brier_calibrated_reward(
             scores.append(0.0)
             continue
         y = ys[idx]
-        if parsed.confidence is None:
+        if parsed.confidence is None or group_size_by_idx[idx] < 2:
             scores.append(y)
             continue
         p = parsed.confidence
         brier_skill = 1.0 - (p - y_bar_by_idx[idx]) ** 2
         scores.append(y + brier_weight * brier_skill)
+    return scores
+
+
+def capped_hybrid_log_reward(
+    completions: Sequence[Any],
+    answer: Sequence[str],
+    answer_type: Sequence[AnswerType] | AnswerType = "yesno",
+    brier_weight: float = 3.5,
+    group_alpha: float = 0.8,
+    min_prob: float = 0.01,
+    cap: float = 0.40,
+    valid_choices: Optional[Sequence[Any]] = None,
+    id: Optional[Sequence[Any] | Any] = None,
+    dataset: Optional[Sequence[Any] | Any] = None,
+    require_confidence: bool = True,
+    **kwargs: Any,
+) -> list[float]:
+    """Smoothly capped, group-centered hybrid proper log-score reward.
+
+    For each prompt group ``g`` of size ``G >= 2`` with empirical pass rate ``y_bar_g``
+    and each parseable rollout with valid confidence ``p_i`` (when ``>= 2`` valid
+    confidences exist in ``g``), let ``p = clip(p_i, min_prob, 1 - min_prob)`` and
+    ``D = log(1 / min_prob)``:
+
+        ll_grp = 1 + (y_bar_g * log(p) + (1 - y_bar_g) * log(1 - p)) / D
+        ll_own = 1 + (y_i     * log(p) + (1 - y_i)     * log(1 - p)) / D
+        S_i    = brier_weight * (group_alpha * ll_grp + (1 - group_alpha) * ll_own)
+        R_i    = y_i + cap * tanh((S_i - S_bar_g) / cap)
+
+    Properties (at default ``brier_weight=3.5, group_alpha=0.8, min_prob=0.01, cap=0.40``):
+    1. Strictly 0% within-group rank reversal even under a 0.15 ``format_reward`` gap:
+       ``cap * tanh(.) in (-0.40, +0.40)`` ensures ``R(1, p_c) + 0.05 > R(0, p_w) + 0.20``.
+    2. Strictly 0% GRPO-advantage sabotage at ``G = 8`` (``2 * cap = 0.80 < (G - 1) / G``).
+    3. ``min_prob = 0.01`` preserves Base Qwen3-VL's ``{0.95, 0.98, 0.99}`` upper tail.
+    4. Single-item groups (``len(idxs) < 2``), missing confidences, and unparseable
+       completions receive ``y_i`` only (0.0 calibration bonus) and do not pollute ``S_bar_g``.
+    """
+    if brier_weight <= 0.0:
+        raise ValueError(
+            f"brier_weight must be > 0 for capped_hybrid_log_reward, got {brier_weight}"
+        )
+    if not (0.0 <= group_alpha <= 1.0):
+        raise ValueError(f"group_alpha must be in [0, 1], got {group_alpha}")
+    if not (0.0 < min_prob < 0.5):
+        raise ValueError(f"min_prob must be in (0, 0.5), got {min_prob}")
+    if not (0.0 < cap < 0.5):
+        raise ValueError(f"cap must be in (0, 0.5), got {cap}")
+
+    denom = math.log(1.0 / min_prob)
+    n = len(completions)
+    types = _broadcast(answer_type, n)
+    choices_list = _broadcast_valid_choices(valid_choices, n)
+    ids = _broadcast(id, n) if id is not None else [None] * n
+    datasets = _broadcast(dataset, n) if dataset is not None else [None] * n
+
+    parsed_list = []
+    ys: list[float] = []
+    groups: dict[tuple[Any, Any], list[int]] = {}
+    for idx, (comp, gold, atype, vchoices) in enumerate(
+        zip(completions, answer, types, choices_list)
+    ):
+        text = extract_completion_text(comp)
+        parsed = parse_response(
+            text,
+            atype,
+            valid_choices=vchoices,
+            require_confidence=require_confidence,
+        )
+        parsed_list.append(parsed)
+        y = 1.0 if (parsed.parse_ok and is_correct(parsed.answer, gold, atype)) else 0.0
+        ys.append(y)
+        group_key = (
+            str(datasets[idx]) if datasets[idx] is not None else "",
+            str(ids[idx]) if ids[idx] is not None else "__single_group__",
+        )
+        groups.setdefault(group_key, []).append(idx)
+
+    scores: list[float] = list(ys)
+    for idxs in groups.values():
+        g_size = len(idxs)
+        if g_size < 2:
+            continue
+        valid_idxs = [
+            j
+            for j in idxs
+            if parsed_list[j].parse_ok and parsed_list[j].confidence is not None
+        ]
+        if len(valid_idxs) < 2:
+            continue
+
+        y_bar_g = sum(ys[j] for j in idxs) / g_size
+        raw_s: dict[int, float] = {}
+        for j in valid_idxs:
+            p_raw = parsed_list[j].confidence
+            assert p_raw is not None
+            p = min(max(p_raw, min_prob), 1.0 - min_prob)
+            log_p = math.log(p)
+            log_1mp = math.log(1.0 - p)
+            ll_grp = 1.0 + (y_bar_g * log_p + (1.0 - y_bar_g) * log_1mp) / denom
+            ll_own = 1.0 + (ys[j] * log_p + (1.0 - ys[j]) * log_1mp) / denom
+            raw_s[j] = brier_weight * (
+                group_alpha * ll_grp + (1.0 - group_alpha) * ll_own
+            )
+
+        s_bar_g = sum(raw_s.values()) / len(valid_idxs)
+        for j in valid_idxs:
+            bonus = cap * math.tanh((raw_s[j] - s_bar_g) / cap)
+            scores[j] = ys[j] + bonus
     return scores
 
 
@@ -454,7 +569,33 @@ def make_reward_funcs(
         _group_brier.__name__ = "group_brier_calibrated_reward"
         return [_group_brier, _fmt]
 
+    if mode == "capped_hybrid_log":
+        def _fmt(completions: Sequence[Any], **kwargs: Any) -> list[float]:
+            return format_reward(
+                completions,
+                answer_type=kwargs.get("answer_type", "yesno"),
+                require_confidence=require_confidence,
+                weight=format_weight,
+                valid_choices=kwargs.get("valid_choices"),
+            )
+
+        def _capped_hybrid_log(completions: Sequence[Any], **kwargs: Any) -> list[float]:
+            return capped_hybrid_log_reward(
+                completions,
+                answer=kwargs["answer"],
+                answer_type=kwargs.get("answer_type", "yesno"),
+                brier_weight=brier_weight,
+                valid_choices=kwargs.get("valid_choices"),
+                id=kwargs.get("id"),
+                dataset=kwargs.get("dataset"),
+                require_confidence=require_confidence,
+            )
+
+        _fmt.__name__ = "format_reward"
+        _capped_hybrid_log.__name__ = "capped_hybrid_log_reward"
+        return [_capped_hybrid_log, _fmt]
+
     raise ValueError(
         f"Unknown reward mode: {mode!r} "
-        "(expected 'binary', 'brier', 'bare_brier', 'log_score', or 'group_brier')"
+        "(expected 'binary', 'brier', 'bare_brier', 'log_score', 'group_brier', or 'capped_hybrid_log')"
     )

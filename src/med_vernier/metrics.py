@@ -57,7 +57,11 @@ def adaptive_ece(
     corrects: Sequence[bool | int],
     n_bins: int = 15,
 ) -> float:
-    """Adaptive Expected Calibration Error (equal-mass quantile bins) in [0, 1]."""
+    """Adaptive Expected Calibration Error (equal-mass quantile bins) in [0, 1].
+
+    Tied confidence values receive their tie-group mean accuracy before quantile
+    binning so the metric is strictly invariant to input ordering.
+    """
     if len(confidences) != len(corrects):
         raise ValueError("confidences and corrects must have equal length")
     if n_bins < 1:
@@ -72,14 +76,28 @@ def adaptive_ece(
         raise ValueError("all confidences must lie in [0, 1]")
 
     order = np.argsort(confs, kind="mergesort")
+    sorted_confs = confs[order]
+    sorted_ys = ys[order]
+
+    # Average outcomes across tied confidence values for strict permutation invariance
+    adj_ys = sorted_ys.copy()
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and sorted_confs[j + 1] == sorted_confs[i]:
+            j += 1
+        if j > i:
+            adj_ys[i : j + 1] = float(np.mean(sorted_ys[i : j + 1]))
+        i = j + 1
+
     k_bins = min(n_bins, n)
-    chunks = np.array_split(order, k_bins)
+    chunks = np.array_split(np.arange(n), k_bins)
     ece = 0.0
     for chunk in chunks:
         if chunk.size == 0:
             continue
-        bin_acc = float(np.mean(ys[chunk]))
-        bin_conf = float(np.mean(confs[chunk]))
+        bin_acc = float(np.mean(adj_ys[chunk]))
+        bin_conf = float(np.mean(sorted_confs[chunk]))
         ece += (chunk.size / n) * abs(bin_acc - bin_conf)
     return float(ece)
 
@@ -202,7 +220,12 @@ def selective_accuracy(
     corrects: Sequence[bool | int],
     coverage: float = 0.8,
 ) -> float:
-    """Accuracy on the top ``coverage`` fraction most confident predictions."""
+    """Expected accuracy on the top ``coverage`` fraction most confident predictions.
+
+    When the top-``k`` cutoff falls inside a tied confidence group of size ``m``
+    with ``c`` correct items and ``r`` remaining slots, contributes exact expected
+    correctness ``r * (c / m)`` so the metric is strictly tie-order-invariant.
+    """
     if len(confidences) != len(corrects):
         raise ValueError("confidences and corrects must have equal length")
     if not (0.0 < coverage <= 1.0):
@@ -211,8 +234,30 @@ def selective_accuracy(
     if n == 0:
         return 0.0
     k = max(1, int(math.ceil(n * coverage)))
-    top_idx = sorted(range(n), key=lambda idx: confidences[idx], reverse=True)[:k]
-    return float(sum(1 for idx in top_idx if bool(corrects[idx])) / k)
+
+    confs = np.asarray(confidences, dtype=np.float64)
+    ys = np.asarray([1.0 if bool(c) else 0.0 for c in corrects], dtype=np.float64)
+    order = np.argsort(-confs, kind="mergesort")
+    sorted_confs = confs[order]
+    sorted_ys = ys[order]
+
+    selected_correct = 0.0
+    remaining = k
+    i = 0
+    while i < n and remaining > 0:
+        j = i
+        while j + 1 < n and sorted_confs[j + 1] == sorted_confs[i]:
+            j += 1
+        block_size = j - i + 1
+        block_correct = float(np.sum(sorted_ys[i : j + 1]))
+        if block_size <= remaining:
+            selected_correct += block_correct
+            remaining -= block_size
+        else:
+            selected_correct += remaining * (block_correct / block_size)
+            remaining = 0
+        i = j + 1
+    return float(selected_correct / k)
 
 
 def bootstrap_ci(

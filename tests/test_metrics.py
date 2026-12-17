@@ -162,3 +162,45 @@ def test_platt_and_temperature_scaling_reduce_overconfidence() -> None:
     cal_temp = apply_platt_scaling(confs, 1.0 / temp, 0.0)
     temp_brier = sum(brier_score_binary(p, y) for p, y in zip(cal_temp, ys)) / len(ys)
     assert temp_brier < raw_brier
+
+
+def test_adaptive_ece_and_selective_accuracy_tie_order_invariance() -> None:
+    import random
+
+    # Analytical selective_accuracy across a tie boundary:
+    # 2 items at 0.90 (both correct), 4 items at 0.65 (1 correct, 3 wrong), 2 items at 0.30 (both wrong).
+    # At coverage=0.5 (k=4 of 8): takes both 0.90 items (2 correct) + 2 of 4 tied 0.65 items (expected 2 * 1/4 = 0.5)
+    # -> exact expected selective accuracy = 2.5 / 4 = 0.625 regardless of input order.
+    confs = [0.90, 0.90, 0.65, 0.65, 0.65, 0.65, 0.30, 0.30]
+    ys = [True, True, True, False, False, False, False, False]
+
+    base_sel = selective_accuracy(confs, ys, coverage=0.5)
+    assert math.isclose(base_sel, 0.625, abs_tol=1e-12)
+
+    # All-tied confidences: AdaECE == |mean(y) - p| and selective_accuracy == mean(y)
+    tied_confs = [0.65] * 20
+    tied_ys = [True] * 13 + [False] * 7
+    assert math.isclose(adaptive_ece(tied_confs, tied_ys, n_bins=15), abs(13 / 20 - 0.65), abs_tol=1e-12)
+    assert math.isclose(selective_accuracy(tied_confs, tied_ys, coverage=0.8), 13 / 20, abs_tol=1e-12)
+
+    # Heavy discrete ties (like Arm 4): strict permutation invariance across 30 random shuffles
+    heavy_confs = [0.75] * 12 + [0.65] * 50 + [0.55] * 20 + [0.45] * 8
+    heavy_ys = (
+        [True] * 10 + [False] * 2
+        + [True] * 31 + [False] * 19
+        + [True] * 9 + [False] * 11
+        + [True] * 2 + [False] * 6
+    )
+    ref_ada = adaptive_ece(heavy_confs, heavy_ys, n_bins=15)
+    ref_sel = selective_accuracy(heavy_confs, heavy_ys, coverage=0.8)
+    ref_aurc, _ = aurc_and_eaurc(heavy_confs, heavy_ys)
+
+    rng = random.Random(12345)
+    idxs = list(range(len(heavy_confs)))
+    for _ in range(30):
+        rng.shuffle(idxs)
+        p_confs = [heavy_confs[i] for i in idxs]
+        p_ys = [heavy_ys[i] for i in idxs]
+        assert math.isclose(adaptive_ece(p_confs, p_ys, n_bins=15), ref_ada, abs_tol=1e-12)
+        assert math.isclose(selective_accuracy(p_confs, p_ys, coverage=0.8), ref_sel, abs_tol=1e-12)
+        assert math.isclose(aurc_and_eaurc(p_confs, p_ys)[0], ref_aurc, abs_tol=1e-12)

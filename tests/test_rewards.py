@@ -7,6 +7,7 @@ from med_vernier.rewards import (
     bare_brier_reward,
     binary_accuracy_reward,
     brier_calibrated_reward,
+    capped_hybrid_log_reward,
     format_reward,
     group_brier_calibrated_reward,
     log_score_calibrated_reward,
@@ -256,3 +257,136 @@ def test_group_brier_grouping_properness_and_pointwise_antihack() -> None:
 
     with pytest.raises(ValueError, match="brier_weight"):
         group_brier_calibrated_reward([_fmt("yes", 0.5)], answer=["yes"], brier_weight=0.0)
+
+    # Single-item groups (len(idxs) == 1) skip the group-empirical Brier bonus to preserve
+    # anti-hack accuracy dominance even when brier_weight >= 1.0 (e.g., wrong + p=0 must not beat right + p=0).
+    singleton_scores = group_brier_calibrated_reward(
+        [_fmt("yes", 0.0), _fmt("no", 0.0), _fmt("yes", 1.0)],
+        answer=["yes", "yes", "yes"],
+        brier_weight=3.0,
+        id=["solo_right_lowp", "solo_wrong_lowp", "solo_right_highp"],
+        dataset=["vqa_rad_train"] * 3,
+    )
+    assert singleton_scores == pytest.approx([1.0, 0.0, 1.0])
+    assert singleton_scores[0] > singleton_scores[1]
+
+
+def test_capped_hybrid_log_dominance_antihack_tail_and_edge_cases() -> None:
+    # 1. 0% within-group rank reversal even under worst-case 0.15 format_reward gap:
+    #    correct with partial format (+0.05) MUST strictly beat wrong with full format (+0.20)
+    #    for every (p_c, p_w) pair and every group composition at G=8, w=3.5, c=0.40.
+    for other_correct in range(7):
+        for p_c in (0.0, 0.01, 0.25, 0.5, 0.94, 0.99, 1.0):
+            for p_w in (0.0, 0.01, 0.25, 0.5, 0.94, 0.99, 1.0):
+                # Rollout 0 is correct with partial format (missing <reasoning> -> fmt=0.05);
+                # Rollout 1 is wrong with full format (fmt=0.20).
+                r0_comp = f"<answer>yes</answer><confidence>{p_c:.2f}</confidence>"
+                r1_comp = _fmt("no", p_w)
+                others = [_fmt("yes", 0.95)] * other_correct + [_fmt("no", 0.95)] * (6 - other_correct)
+                batch = [r0_comp, r1_comp] + others
+                r_cal = capped_hybrid_log_reward(
+                    batch,
+                    answer=["yes"] * 8,
+                    brier_weight=3.5,
+                    group_alpha=0.8,
+                    min_prob=0.01,
+                    cap=0.40,
+                    id=["g"] * 8,
+                    dataset=["vqa_rad_train"] * 8,
+                )
+                r_fmt = format_reward(batch, answer_type="yesno", require_confidence=True, weight=0.2)
+                assert math.isclose(r_fmt[0], 0.05)
+                assert math.isclose(r_fmt[1], 0.20)
+                assert (r_cal[0] + r_fmt[0]) > (r_cal[1] + r_fmt[1])
+
+    # 2. 0% GRPO-advantage sabotage at G=8, w=3.5, alpha=0.8, min_prob=0.01, cap=0.40:
+    #    flipping rollout 0 from y_0=1 -> y_0=0 MUST strictly decrease A_0 = R_0 - mean(R)
+    #    across all sibling pass counts and confidence extremes.
+    for other_correct in range(8):
+        for p0 in (0.0, 0.01, 0.25, 0.5, 0.75, 0.99, 1.0):
+            for p_sib in (0.01, 0.5, 0.99):
+                others = [_fmt("yes", p_sib)] * other_correct + [_fmt("no", p_sib)] * (7 - other_correct)
+                r_right = capped_hybrid_log_reward(
+                    [_fmt("yes", p0)] + others,
+                    answer=["yes"] * 8,
+                    id=["g"] * 8,
+                    dataset=["vqa_rad_train"] * 8,
+                )
+                r_wrong = capped_hybrid_log_reward(
+                    [_fmt("no", p0)] + others,
+                    answer=["yes"] * 8,
+                    id=["g"] * 8,
+                    dataset=["vqa_rad_train"] * 8,
+                )
+                adv_right = r_right[0] - sum(r_right) / 8.0
+                adv_wrong = r_wrong[0] - sum(r_wrong) / 8.0
+                assert adv_right > adv_wrong
+
+    # 3. Strict separation of {0.95, 0.98, 0.99} at min_prob=0.01:
+    #    - On 8/8 easy group (y_bar=1.0): 0.99 > 0.98 > 0.95
+    #    - On 0/8 hard group (y_bar=0.0): 0.95 > 0.98 > 0.99
+    easy_scores = capped_hybrid_log_reward(
+        [_fmt("yes", p) for p in (0.95, 0.98, 0.99, 0.95, 0.95, 0.95, 0.95, 0.95)],
+        answer=["yes"] * 8,
+        id=["easy"] * 8,
+        dataset=["vqa_rad_train"] * 8,
+    )
+    assert easy_scores[2] > easy_scores[1] > easy_scores[0]
+
+    hard_scores = capped_hybrid_log_reward(
+        [_fmt("no", p) for p in (0.95, 0.98, 0.99, 0.95, 0.95, 0.95, 0.95, 0.95)],
+        answer=["yes"] * 8,
+        id=["hard"] * 8,
+        dataset=["vqa_rad_train"] * 8,
+    )
+    assert hard_scores[0] > hard_scores[1] > hard_scores[2]
+
+    # 4. Singleton fallback (len < 2 -> y_i only), missing confidence, unparseable, & multi-prompt grouping
+    mixed_comps = [
+        _fmt("yes", 0.0),                                 # solo1 (len=1) -> 1.0
+        _fmt("no", 0.0),                                  # solo2 (len=1) -> 0.0
+        _fmt("yes", 0.50),                                # g1: valid, y=1, optimal p=0.5
+        _fmt("no", 0.95),                                 # g1: valid, y=0, overconf
+        "<reasoning>ok</reasoning><answer>yes</answer>",  # g1: missing conf -> y=1.0 only, excluded from S_bar
+        "gibberish",                                      # g1: unparseable -> 0.0, excluded from S_bar
+        _fmt("yes", 0.50),                                # g2: only 1 valid conf + 1 missing -> both get y_i only
+        "<reasoning>ok</reasoning><answer>no</answer>",   # g2: missing conf -> 0.0
+    ]
+    mixed_scores = capped_hybrid_log_reward(
+        mixed_comps,
+        answer=["yes"] * 8,
+        id=["solo1", "solo2", "g1", "g1", "g1", "g1", "g2", "g2"],
+        dataset=["vqa_rad_train"] * 8,
+    )
+    assert mixed_scores[0] == pytest.approx(1.0)
+    assert mixed_scores[1] == pytest.approx(0.0)
+    # In g1 (y_bar=2/4=0.5): index 2 has strictly higher S than index 3, so bonus[2] > 0 > bonus[3]
+    assert mixed_scores[2] > 1.0
+    assert mixed_scores[3] < 0.0
+    assert mixed_scores[2] + mixed_scores[3] == pytest.approx(1.0)  # symmetric tanh around mean of 2 valid items
+    assert mixed_scores[4] == pytest.approx(1.0)
+    assert mixed_scores[5] == pytest.approx(0.0)
+    # In g2: only 1 valid confidence -> no calibration bonus
+    assert mixed_scores[6] == pytest.approx(1.0)
+    assert mixed_scores[7] == pytest.approx(0.0)
+
+    # 5. Wiring via make_reward_funcs & parameter validation
+    funcs = make_reward_funcs(mode="capped_hybrid_log", brier_weight=3.5, format_weight=0.2)
+    assert len(funcs) == 2
+    assert funcs[0].__name__ == "capped_hybrid_log_reward"
+    assert funcs[1].__name__ == "format_reward"
+    assert funcs[0](
+        mixed_comps,
+        answer=["yes"] * 8,
+        id=["solo1", "solo2", "g1", "g1", "g1", "g1", "g2", "g2"],
+        dataset=["vqa_rad_train"] * 8,
+    ) == pytest.approx(mixed_scores)
+
+    with pytest.raises(ValueError, match="brier_weight"):
+        capped_hybrid_log_reward([_fmt("yes", 0.5)], answer=["yes"], brier_weight=0.0)
+    with pytest.raises(ValueError, match="group_alpha"):
+        capped_hybrid_log_reward([_fmt("yes", 0.5)], answer=["yes"], group_alpha=1.5)
+    with pytest.raises(ValueError, match="min_prob"):
+        capped_hybrid_log_reward([_fmt("yes", 0.5)], answer=["yes"], min_prob=0.5)
+    with pytest.raises(ValueError, match="cap"):
+        capped_hybrid_log_reward([_fmt("yes", 0.5)], answer=["yes"], cap=0.5)

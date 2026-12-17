@@ -60,7 +60,7 @@ Never advance to the next compute tier until every criterion in the active gate 
 - **If G0 fails:** Fix the pipeline bug and re-run Phase 0 before spending any Phase 1 CU.
 
 ### Gate G1 — After Phase 1 Arm 0 Baseline (36 CU spent; protects 964 CU)
-1. **Headroom & sanity:** `vqa_rad_test` and `path_vqa_test` accuracy in `(55%, 92%)`; `medqa_test > 35%`; `medxpertqa_mm_test >= 11%` *(above 10% random; published zero-shot `Qwen3-VL-4B` is ~13.4–13.5%)*; `parse_rate >= 95%` on every benchmark.
+1. **Headroom & sanity:** `vqa_rad_test` and `path_vqa_test` accuracy in `(55%, 92%)`; `medqa_test > 35%`; `medxpertqa_mm_test > 20%` *(5-choice A–E = 20% random chance; locked Arm 0 `Qwen3-VL-4B-Instruct` scores 23.6%)*; `parse_rate >= 95%` on every benchmark.
 2. **Calibration & perturbation signal:** Confidence std `> 0.05` (non-degenerate) or `AdaECE > 0.05` (clear miscalibration headroom); `degraded-image@0.5` drops Arm 0 accuracy by `>= 3 pp` without collapsing to random.
 3. **Contamination audit:** `contamination_report.json` verified across all 5 test benchmarks (including `medxpertqa_mm_test`) with perceptual image dHash + text dedup achieving **0% post-filter residual leakage** and documented raw purge breakdown (note: `vqa_rad_train` has ~43.6% raw image overlap with `vqa_rad_test` because VQA-RAD's official splits share 315 scans, yielding ~14.3% overall raw purge and `3,377` clean train items).
 4. **Immutable lock:** `baseline.json` and `baseline_predictions.jsonl` archived to both Google Drive and private HF Hub before any training begins.

@@ -25,7 +25,14 @@ from .eval import adapter_targets_vision_layers, apply_max_pixels
 from .rewards import make_reward_funcs
 from .schema import read_json, write_json
 
-REWARD_MODES = ("binary", "brier", "bare_brier", "log_score", "group_brier")
+REWARD_MODES = (
+    "binary",
+    "brier",
+    "bare_brier",
+    "log_score",
+    "group_brier",
+    "capped_hybrid_log",
+)
 _INIT_MERGE_MARKER = ".init_adapter_source.json"
 
 
@@ -93,10 +100,17 @@ def validate_init_adapter_for_grpo(
     init_adapter: Optional[str | Path],
     fast_inference: bool,
 ) -> None:
-    """Reject vision-LoRA init adapters under vLLM colocate fast_inference=True."""
-    if not init_adapter or not fast_inference:
+    """Reject missing or vision-LoRA init adapters before loading the base model."""
+    if not init_adapter:
         return
-    if adapter_targets_vision_layers(init_adapter):
+    init_path = Path(init_adapter)
+    if not init_path.exists():
+        raise FileNotFoundError(
+            f"Init adapter path does not exist: {init_adapter}"
+        )
+    if not fast_inference:
+        return
+    if adapter_targets_vision_layers(init_path):
         raise ValueError(
             f"Init adapter {init_adapter} targets vision-encoder layers, which are "
             "incompatible with fast_inference=True (vLLM colocate). Train SFT with "
@@ -153,6 +167,13 @@ def _load_init_adapter_weights(model: Any, init_adapter: str | Path) -> int:
     if unexpected:
         raise RuntimeError(
             f"Unexpected LoRA keys when warm-starting from {init_adapter}: {unexpected[:5]}"
+        )
+    missing_lora = [
+        k for k in (getattr(incompatible, "missing_keys", []) or []) if "lora_" in str(k)
+    ]
+    if missing_lora:
+        raise RuntimeError(
+            f"Missing LoRA keys when warm-starting from {init_adapter}: {missing_lora[:5]}"
         )
     lora_b_sq = 0.0
     for name, param in model.named_parameters():
@@ -371,6 +392,11 @@ def main(argv: list[str] | None = None) -> None:
         args.scale_rewards if args.scale_rewards is not None else cfg.get("scale_rewards")
     )
     frontier_path = args.frontier_ids or cfg.get("frontier_ids")
+    lora_r, lora_alpha = _resolve_init_adapter_lora_dims(
+        init_adapter,
+        default_r=int(cfg.get("lora_r", 16)),
+        default_alpha=int(cfg.get("lora_alpha", 16)),
+    )
 
     resolved_cfg = dict(cfg)
     resolved_cfg.update(
@@ -381,6 +407,8 @@ def main(argv: list[str] | None = None) -> None:
             "output_dir": str(output_dir),
             "sync_dir": str(sync_dir) if sync_dir is not None else None,
             "init_adapter": str(init_adapter) if init_adapter is not None else None,
+            "lora_r": lora_r,
+            "lora_alpha": lora_alpha,
             "seed": seed,
             "data_seed": data_seed,
             "report_to": report_to,
@@ -476,11 +504,6 @@ def main(argv: list[str] | None = None) -> None:
         if hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
     else:
-        lora_r, lora_alpha = _resolve_init_adapter_lora_dims(
-            init_adapter,
-            default_r=int(cfg.get("lora_r", 16)),
-            default_alpha=int(cfg.get("lora_alpha", 16)),
-        )
         model = FastVisionModel.get_peft_model(
             model,
             finetune_vision_layers=bool(cfg.get("finetune_vision_layers", False)),

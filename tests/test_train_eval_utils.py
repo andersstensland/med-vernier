@@ -391,6 +391,14 @@ def test_validate_init_adapter_for_grpo_rejects_vision_lora(tmp_path: Path) -> N
     from med_vernier.schema import write_json
     from med_vernier.train_grpo import validate_init_adapter_for_grpo
 
+    # Missing path must fail fast before loading base model + vLLM
+    missing = tmp_path / "does_not_exist"
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        validate_init_adapter_for_grpo(missing, fast_inference=True)
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        validate_init_adapter_for_grpo(missing, fast_inference=False)
+    validate_init_adapter_for_grpo(None, fast_inference=True)
+
     vis_dir = tmp_path / "sft_vis"
     vis_dir.mkdir()
     write_json(
@@ -967,13 +975,79 @@ def test_resolve_init_adapter_lora_dims_and_warm_start(tmp_path: Path) -> None:
         assert _load_init_adapter_weights(m, ad) == 2
 
     # Unexpected keys must raise
-    fake_peft.set_peft_model_state_dict = lambda *_a, **_kw: SimpleNamespace(unexpected_keys=["bad.key"])
+    fake_peft.set_peft_model_state_dict = lambda *_a, **_kw: SimpleNamespace(unexpected_keys=["bad.key"], missing_keys=[])
     with patch.dict(sys.modules, {"peft": fake_peft}):
         with pytest.raises(RuntimeError, match="Unexpected LoRA keys"):
             _load_init_adapter_weights(_FakeModel(0.5), ad)
 
+    # Missing base-model keys are normal in PEFT and must NOT raise
+    fake_peft.set_peft_model_state_dict = lambda *_a, **_kw: SimpleNamespace(
+        unexpected_keys=[], missing_keys=["base_model.model.layers.0.self_attn.q_proj.weight"]
+    )
+    with patch.dict(sys.modules, {"peft": fake_peft}):
+        assert _load_init_adapter_weights(_FakeModel(0.5), ad) == 2
+
+    # Missing LoRA keys must raise
+    fake_peft.set_peft_model_state_dict = lambda *_a, **_kw: SimpleNamespace(
+        unexpected_keys=[], missing_keys=["base_model.model.layers.0.mlp.gate_proj.lora_A.default.weight"]
+    )
+    with patch.dict(sys.modules, {"peft": fake_peft}):
+        with pytest.raises(RuntimeError, match="Missing LoRA keys"):
+            _load_init_adapter_weights(_FakeModel(0.5), ad)
+
     # Zero lora_B norm after load must raise
-    fake_peft.set_peft_model_state_dict = lambda *_a, **_kw: SimpleNamespace(unexpected_keys=[])
+    fake_peft.set_peft_model_state_dict = lambda *_a, **_kw: SimpleNamespace(unexpected_keys=[], missing_keys=[])
     with patch.dict(sys.modules, {"peft": fake_peft}):
         with pytest.raises(RuntimeError, match="lora_B norm is 0.0"):
             _load_init_adapter_weights(_FakeModel(0.0), ad)
+
+
+def test_train_grpo_records_resolved_init_adapter_lora_dims_in_config(tmp_path: Path) -> None:
+    from med_vernier import train_grpo as grpo_mod
+    from med_vernier.schema import write_json
+
+    init_dir = tmp_path / "rft_r32"
+    init_dir.mkdir()
+    write_json(
+        init_dir / "adapter_config.json",
+        {"r": 32, "lora_alpha": 64, "target_modules": ["q_proj", "v_proj"]},
+    )
+
+    cfg_path = tmp_path / "grpo.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "model_id": "Qwen/Qwen3-VL-4B-Instruct",
+                "output_dir": str(tmp_path / "out"),
+                "lora_r": 16,
+                "lora_alpha": 16,
+                "fast_inference": True,
+                "finetune_vision_layers": False,
+                "train_datasets": [{"name": "vqa_rad_train", "closed_only": True}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Stop right after _save_resolved_config by returning an empty dataset (raises ValueError before GPU import)
+    with patch.object(grpo_mod, "load_benchmark", return_value=[]):
+        with pytest.raises(ValueError, match="GRPO training dataset is empty"):
+            grpo_mod.main(
+                [
+                    "--config",
+                    str(cfg_path),
+                    "--init-adapter",
+                    str(init_dir),
+                    "--output-dir",
+                    str(tmp_path / "out"),
+                    "--sync-dir",
+                    str(tmp_path / "sync"),
+                ]
+            )
+
+    saved_local = yaml.safe_load((tmp_path / "out" / "config_resolved.yaml").read_text(encoding="utf-8"))
+    saved_sync = yaml.safe_load((tmp_path / "sync" / "config_resolved.yaml").read_text(encoding="utf-8"))
+    assert saved_local == saved_sync
+    assert saved_local["lora_r"] == 32
+    assert saved_local["lora_alpha"] == 64
+    assert saved_local["init_adapter"] == str(init_dir)
